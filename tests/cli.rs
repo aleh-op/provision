@@ -2076,6 +2076,27 @@ fn a_register_that_did_not_leak_out_of_a_use_says_so() {
     assert!(text.contains("do not leak back"), "{text}");
 }
 
+/// A `vars` value computed from a register is register-derived (D14) and
+/// gets the same hint, but nothing registered it: the hint says bound.
+#[test]
+fn a_register_derived_var_that_did_not_leak_out_of_a_use_is_called_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("prod.yml"),
+        "description: produces\nsteps:\n  - name: compute\n    shell: \"echo 1.2.3\"\n    register: out\n    changed_when: \"false\"\n  - vars:\n      version: \"{{ out.stdout }}\"\n",
+    )
+    .unwrap();
+    let path = dir.path().join("cons.yml");
+    std::fs::write(
+        &path,
+        "description: consumes\nsteps:\n  - name: use it\n    use: ./prod.yml\n  - name: read it\n    shell: \"echo {{ version }}\"\n    changed_when: \"false\"\n",
+    )
+    .unwrap();
+    let (code, text) = run_text(&["validate", &path.display().to_string()]);
+    assert_eq!(code, EXIT_VALIDATION, "{text}");
+    assert!(text.contains("`version` is bound inside a `use`"), "{text}");
+}
+
 // #128: a step reading its own register in `changed_when` passed `validate`
 // and `plan`, then `apply` ran the command and failed on an undefined name —
 // with the `use` hint above, which blamed a boundary that was not there.
