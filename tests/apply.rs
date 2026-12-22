@@ -5368,8 +5368,8 @@ const OTHER_SHA: &str = "a1621be95040239ee14362c16e20510ddc20f527d772d823b2a1679
 /// than a stand-in. Thirty lines of `std::net` beats a dependency or a
 /// `python3 -m http.server` the suite would then need on every machine.
 ///
-/// `GET /file` is the body; anything else is 404. The thread runs until the
-/// test process exits.
+/// `GET /file` is the body; `GET /flaky` is a 503 the first time and the body
+/// after; anything else is 404. The thread runs until the test process exits.
 fn http_server() -> String {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local listener");
@@ -5378,12 +5378,18 @@ fn http_server() -> String {
         .expect("the port the OS handed out")
         .port();
     std::thread::spawn(move || {
+        let mut flaked = false;
         for stream in listener.incoming() {
             let Ok(mut s) = stream else { continue };
             let mut buf = [0u8; 1024];
             let n = s.read(&mut buf).unwrap_or(0);
             let head = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[])).into_owned();
-            let reply: Vec<u8> = if head.starts_with("GET /file ") {
+            let flaky = head.starts_with("GET /flaky ");
+            let reply: Vec<u8> = if flaky && !flaked {
+                flaked = true;
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec()
+            } else if flaky || head.starts_with("GET /file ") {
                 let mut v = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     BODY.len()
@@ -5728,6 +5734,18 @@ fn a_non_2xx_response_fails_and_writes_nothing() {
         !artifact_in(dir.path()).exists(),
         "a 404 left a file behind"
     );
+}
+
+// #122: the step cannot take `retry` (§4), so curl's own is the only one, and
+// it was `--retry 0`. One 503 failed the documented bootstrap path.
+#[test]
+fn a_transient_server_error_is_retried_and_the_download_lands() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = http_server();
+    let args = dl_vars(&format!("{base}/flaky"), BODY_SHA);
+    let (code, out) = apply(dir.path(), "download.yml", &as_args(&args));
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(std::fs::read(artifact_in(dir.path())).unwrap(), BODY);
 }
 
 #[test]
