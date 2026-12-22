@@ -8,9 +8,10 @@
 //! sudo it must not, because being unable to create a file next to the
 //! destination is the whole reason the step said sudo.
 
-use super::{Ctx, Effect};
+use super::{Acted, Ctx, Effect, place};
 use crate::config::model::Step;
 use crate::error::Result;
+use crate::report::Failure;
 use crate::template::{Engine, expanduser, expanduser_in};
 use crate::yaml::N;
 use minijinja::Value;
@@ -68,7 +69,7 @@ pub(crate) struct Spec {
 /// time, and a merge cannot know its own until it has read the disk (§6.11).
 /// It goes through a `Spec` rather than a second copy of the sudo rule,
 /// because two readers that drift are two answers to "what is on disk".
-pub(crate) fn probe(path: &str, ctx: &Ctx<'_>) -> std::result::Result<Option<Vec<u8>>, String> {
+pub(crate) fn probe(path: &str, ctx: &Ctx<'_>) -> Acted<Option<Vec<u8>>> {
     let reader = Spec {
         path: path.to_string(),
         state: State::File,
@@ -83,7 +84,9 @@ pub(crate) fn probe(path: &str, ctx: &Ctx<'_>) -> std::result::Result<Option<Vec
     match stat(path, ctx)?.kind {
         Kind::Missing => Ok(None),
         Kind::File => reader.read(ctx).map(Some),
-        _ => Err(format!("{path} exists and is not a regular file")),
+        _ => Err(Failure::new(format!(
+            "{path} exists and is not a regular file"
+        ))),
     }
 }
 
@@ -373,31 +376,21 @@ impl Meta {
     }
 }
 
-/// The mode of an existing regular file at `path`, read the way `file` reads
-/// one — as root when the step said sudo. `None` when there is no such file or
-/// it cannot be read.
-///
-/// For another action that writes a file and, like `file` (spec §6.3), keeps
-/// an existing target's mode when the step does not declare one.
-pub(crate) fn existing_mode(path: &str, ctx: &Ctx<'_>) -> Option<u32> {
-    stat(path, ctx)
-        .ok()
-        .filter(|m| m.kind == Kind::File)
-        .map(|m| m.mode)
+/// The mode of an existing regular file at `path`, or `None` when there is no
+/// such file. For an action that keeps an existing target's mode (spec §6.3).
+pub(crate) fn existing_mode(path: &str, ctx: &Ctx<'_>) -> Acted<Option<u32>> {
+    let meta = stat(path, ctx)?;
+    Ok((meta.kind == Kind::File).then_some(meta.mode))
 }
 
 /// Read the target's type, mode, owner and group — as root when the step said
 /// sudo. `stat` does not follow symlinks by default on either platform, which
 /// is what `state: link` needs.
-fn stat(path: &str, ctx: &Ctx<'_>) -> std::result::Result<Meta, String> {
+fn stat(path: &str, ctx: &Ctx<'_>) -> Acted<Meta> {
     if ctx.reads_as_root() {
-        let got = ctx
-            .as_root(&["stat", stat_format(), path])
-            .map_err(|e| format!("cannot run stat: {e}"))?;
+        let got = ctx.as_root(&["stat", stat_format(), path])?;
         if got.rc != 0 {
-            // stat fails the same way for "not there" and "cannot look", and
-            // only the first is an answer. A parent directory that denies
-            // even root is not a case worth inventing.
+            ctx.confirm_root(path)?;
             return Ok(Meta::missing());
         }
         return Ok(parse_stat(&String::from_utf8_lossy(&got.stdout)));
@@ -411,11 +404,16 @@ fn stat(path: &str, ctx: &Ctx<'_>) -> std::result::Result<Meta, String> {
             group: String::new(),
         }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Meta::missing()),
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(format!(
-            "cannot read {path} ({e}); add `sudo: true` to read it as root"
-        )),
-        Err(e) => Err(format!("cannot read {path}: {e}")),
+        Err(e) => Err(cannot_read(path, &e)),
     }
+}
+
+fn cannot_read(path: &str, e: &std::io::Error) -> Failure {
+    Failure::new(if e.kind() == std::io::ErrorKind::PermissionDenied {
+        format!("cannot read {path} ({e}); add `sudo: true` to read it as root")
+    } else {
+        format!("cannot read {path}: {e}")
+    })
 }
 
 // The raw `st_mode`, not a type name and a permission string. It was
@@ -516,24 +514,21 @@ fn kind_of(m: &std::fs::Metadata) -> Kind {
 
 impl Spec {
     /// Probe only. Touches nothing.
-    pub(crate) fn plan(&self, ctx: &Ctx<'_>) -> Effect {
+    pub(crate) fn plan(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
         self.reach(ctx, false)
     }
 
-    pub(crate) fn apply(&self, ctx: &Ctx<'_>) -> Effect {
+    pub(crate) fn apply(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
         self.reach(ctx, true)
     }
 
     /// One body for both, because a plan that does not compute exactly what
     /// apply would do is a plan that can disagree with it.
-    fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Effect {
+    fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
         if ctx.sudo && !ctx.root_available {
-            return Effect::Unprobed;
+            return Ok(Effect::Unprobed);
         }
-        let meta = match stat(&self.path, ctx) {
-            Ok(m) => m,
-            Err(msg) => return failed(msg),
-        };
+        let meta = stat(&self.path, ctx)?;
         match self.state {
             State::Absent => self.absent(ctx, &meta, act),
             State::Dir => self.dir(ctx, &meta, act),
@@ -544,321 +539,228 @@ impl Spec {
 
     // Spec §6.3: a path that is already gone is `ok`, not `changed`. That is
     // the case the second run of every idempotency test lands on.
-    fn absent(&self, ctx: &Ctx<'_>, meta: &Meta, act: bool) -> Effect {
+    fn absent(&self, ctx: &Ctx<'_>, meta: &Meta, act: bool) -> Acted<Effect> {
         if meta.kind == Kind::Missing {
-            return Effect::Ok;
+            return Ok(Effect::Ok);
         }
-        let non_empty_dir = meta.kind == Kind::Dir && !self.dir_is_empty(ctx);
-        if non_empty_dir && !self.force {
-            return failed(format!(
+        if meta.kind == Kind::Dir && !self.force && !self.dir_is_empty(ctx)? {
+            return Err(Failure::new(format!(
                 "{} is a directory and is not empty; set `force: true` to remove it",
                 self.path
-            ));
+            )));
         }
-        if act && let Err(e) = self.remove(ctx, meta.kind) {
-            return failed(e);
+        if act {
+            self.remove(ctx, meta.kind)?;
         }
-        Effect::Changed(Some(format!("remove {}", self.path)))
+        Ok(Effect::Changed(Some(format!("remove {}", self.path))))
     }
 
-    fn dir(&self, ctx: &Ctx<'_>, meta: &Meta, act: bool) -> Effect {
+    fn dir(&self, ctx: &Ctx<'_>, meta: &Meta, act: bool) -> Acted<Effect> {
         match meta.kind {
             Kind::Missing => {
                 let mode = self.mode.unwrap_or(0o755);
-                if act && let Err(e) = self.make_dir(ctx, mode) {
-                    return failed(e);
+                if act {
+                    self.make_dir(ctx, mode)?;
                 }
-                Effect::Changed(Some(format!(
+                Ok(Effect::Changed(Some(format!(
                     "create directory {} mode {mode:04o}",
                     self.path
-                )))
+                ))))
             }
             Kind::Dir => self.metadata_only(ctx, meta, act),
-            _ => failed(format!("{} exists and is not a directory", self.path)),
+            _ => Err(Failure::new(format!(
+                "{} exists and is not a directory",
+                self.path
+            ))),
         }
     }
 
-    fn link(&self, ctx: &Ctx<'_>, meta: &Meta, act: bool) -> Effect {
+    fn link(&self, ctx: &Ctx<'_>, meta: &Meta, act: bool) -> Acted<Effect> {
         let want = self.link_to.as_deref().unwrap_or_default();
         match meta.kind {
             Kind::Link => {
-                let have = self.read_link(ctx);
+                let have = self.read_link(ctx)?;
                 if have
                     .as_deref()
                     .is_some_and(|h| same_target(h, want, &self.path))
                 {
-                    return Effect::Ok;
+                    return Ok(Effect::Ok);
                 }
-                if act && let Err(e) = self.make_link(ctx, want) {
-                    return failed(e);
+                if act {
+                    self.make_link(ctx, want)?;
                 }
-                Effect::Changed(Some(format!(
+                Ok(Effect::Changed(Some(format!(
                     "link {} → {want} (was {})",
                     self.path,
                     have.unwrap_or_else(|| "?".into())
-                )))
+                ))))
             }
             Kind::Missing => {
-                if act && let Err(e) = self.make_link(ctx, want) {
-                    return failed(e);
+                if act {
+                    self.make_link(ctx, want)?;
                 }
-                Effect::Changed(Some(format!("link {} → {want}", self.path)))
+                Ok(Effect::Changed(Some(format!(
+                    "link {} → {want}",
+                    self.path
+                ))))
             }
             // Spec §6.3: replacing a real file or directory with a link is
             // destructive enough to have to be asked for.
             _ => {
                 if !self.force {
-                    return failed(format!(
+                    return Err(Failure::new(format!(
                         "{} exists and is not a symlink; set `force: true` to replace it",
                         self.path
-                    ));
+                    )));
                 }
                 if act {
-                    if let Err(e) = self.remove(ctx, meta.kind) {
-                        return failed(e);
-                    }
-                    if let Err(e) = self.make_link(ctx, want) {
-                        return failed(e);
-                    }
+                    self.remove(ctx, meta.kind)?;
+                    self.make_link(ctx, want)?;
                 }
-                Effect::Changed(Some(format!("replace {} with a link to {want}", self.path)))
+                Ok(Effect::Changed(Some(format!(
+                    "replace {} with a link to {want}",
+                    self.path
+                ))))
             }
         }
     }
 
-    fn file(&self, ctx: &Ctx<'_>, meta: &Meta, act: bool) -> Effect {
+    fn file(&self, ctx: &Ctx<'_>, meta: &Meta, act: bool) -> Acted<Effect> {
         let want = self.content.as_deref().unwrap_or_default();
-        match meta.kind {
-            Kind::Missing => {
-                let mode = self.mode.unwrap_or(0o644);
-                if act && let Err(e) = self.write(ctx, want, mode) {
-                    return failed(e);
-                }
-                Effect::Changed(Some(diff(
-                    "",
-                    &String::from_utf8_lossy(want),
-                    self.label.as_deref().unwrap_or(&self.path),
-                )))
-            }
+        let (have, kept_mode) = match meta.kind {
+            Kind::Missing => (Vec::new(), 0o644),
             Kind::File => {
-                let have = match self.read(ctx) {
-                    Ok(b) => b,
-                    Err(e) => return failed(e),
-                };
+                let have = self.read(ctx)?;
                 if have == want {
                     return self.metadata_only(ctx, meta, act);
                 }
                 // An existing target keeps the mode it has unless `mode` says
                 // otherwise (spec §6.3).
-                let mode = self.mode.unwrap_or(meta.mode);
-                if act {
-                    if let Err(e) = self.write(ctx, want, mode) {
-                        return failed(e);
-                    }
-                    if let Err(e) = self.own(ctx) {
-                        return failed(e);
-                    }
-                }
-                Effect::Changed(Some(diff(
-                    &String::from_utf8_lossy(&have),
-                    &String::from_utf8_lossy(want),
-                    self.label.as_deref().unwrap_or(&self.path),
-                )))
+                (have, meta.mode)
             }
-            _ => failed(format!("{} exists and is not a regular file", self.path)),
+            _ => {
+                return Err(Failure::new(format!(
+                    "{} exists and is not a regular file",
+                    self.path
+                )));
+            }
+        };
+        if act {
+            self.write(ctx, want, self.mode.unwrap_or(kept_mode))?;
         }
+        Ok(Effect::Changed(Some(diff(
+            &String::from_utf8_lossy(&have),
+            &String::from_utf8_lossy(want),
+            self.label.as_deref().unwrap_or(&self.path),
+        ))))
     }
 
     /// The content already matches, or there is none: only mode, owner and
     /// group are left to compare.
-    fn metadata_only(&self, ctx: &Ctx<'_>, meta: &Meta, act: bool) -> Effect {
+    fn metadata_only(&self, ctx: &Ctx<'_>, meta: &Meta, act: bool) -> Acted<Effect> {
+        let mode = self.mode.filter(|m| MODE_APPLIES && *m != meta.mode);
+        let owner = self.owner.as_deref().filter(|o| *o != meta.owner);
+        let group = self.group.as_deref().filter(|g| *g != meta.group);
+
         let mut deltas = Vec::new();
-        if MODE_APPLIES && let Some(m) = self.mode.filter(|m| *m != meta.mode) {
+        if let Some(m) = mode {
             deltas.push(format!("mode {:04o} → {m:04o}", meta.mode));
         }
-        if let Some(o) = self.owner.as_deref().filter(|o| *o != meta.owner) {
+        if let Some(o) = owner {
             deltas.push(format!("owner {} → {o}", blank(&meta.owner)));
         }
-        if let Some(g) = self.group.as_deref().filter(|g| *g != meta.group) {
+        if let Some(g) = group {
             deltas.push(format!("group {} → {g}", blank(&meta.group)));
         }
         if deltas.is_empty() {
-            return Effect::Ok;
+            return Ok(Effect::Ok);
         }
         if act {
-            if MODE_APPLIES
-                && let Some(m) = self.mode
-                && let Err(e) = self.chmod(ctx, m)
-            {
-                return failed(e);
+            let owned = owner.is_some() || group.is_some();
+            if owned {
+                self.own(ctx)?;
             }
-            if let Err(e) = self.own(ctx) {
-                return failed(e);
+            // After `chown`, which clears setuid and setgid on Linux.
+            if owned || mode.is_some() {
+                self.chmod(ctx, self.mode.unwrap_or(meta.mode))?;
             }
         }
-        Effect::Changed(Some(deltas.join("\n")))
+        Ok(Effect::Changed(Some(deltas.join("\n"))))
     }
 
     // ── the operations, once each, sudo and not ──────────────────────────
 
-    fn read(&self, ctx: &Ctx<'_>) -> std::result::Result<Vec<u8>, String> {
+    fn read(&self, ctx: &Ctx<'_>) -> Acted<Vec<u8>> {
         if ctx.reads_as_root() {
-            let got = ctx
-                .as_root(&["cat", &self.path])
-                .map_err(|e| format!("cannot run cat: {e}"))?;
-            if got.how != crate::exec::process::How::Exited {
-                return Err(format!("reading {} did not finish", self.path));
-            }
+            let got = ctx.as_root(&["cat", &self.path])?;
             if got.rc != 0 {
-                return Err(format!(
+                return Err(Failure::new(format!(
                     "cannot read {} as root: {}",
                     self.path,
                     got.stderr_text().trim()
-                ));
+                )));
             }
             return Ok(got.stdout);
         }
-        std::fs::read(&self.path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                format!(
-                    "cannot read {} ({e}); add `sudo: true` to read it as root",
-                    self.path
-                )
-            } else {
-                format!("cannot read {}: {e}", self.path)
-            }
-        })
+        std::fs::read(&self.path).map_err(|e| cannot_read(&self.path, &e))
     }
 
-    fn read_link(&self, ctx: &Ctx<'_>) -> Option<String> {
+    fn read_link(&self, ctx: &Ctx<'_>) -> Acted<Option<String>> {
         if ctx.reads_as_root() {
-            let got = ctx.as_root(&["readlink", &self.path]).ok()?;
-            if got.rc != 0 {
-                return None;
-            }
-            return Some(String::from_utf8_lossy(&got.stdout).trim_end().to_string());
+            let got = ctx.as_root(&["readlink", &self.path])?;
+            let target = String::from_utf8_lossy(&got.stdout).trim_end().to_string();
+            return Ok((got.rc == 0).then_some(target));
         }
-        std::fs::read_link(&self.path)
+        Ok(std::fs::read_link(&self.path)
             .ok()
-            .map(|p| p.display().to_string())
+            .map(|p| p.display().to_string()))
     }
 
-    fn dir_is_empty(&self, ctx: &Ctx<'_>) -> bool {
+    fn dir_is_empty(&self, ctx: &Ctx<'_>) -> Acted<bool> {
         if ctx.reads_as_root() {
-            return match ctx.as_root(&["ls", "-A", &self.path]) {
-                Ok(got) => got.stdout.iter().all(u8::is_ascii_whitespace),
-                Err(_) => false,
-            };
+            let got = ctx.as_root(&["ls", "-A", &self.path])?;
+            if got.rc != 0 {
+                return Err(Failure::new(format!(
+                    "cannot list {} as root: {}",
+                    self.path,
+                    got.stderr_text().trim()
+                )));
+            }
+            return Ok(got.stdout.iter().all(u8::is_ascii_whitespace));
         }
-        std::fs::read_dir(&self.path).is_ok_and(|mut d| d.next().is_none())
+        Ok(std::fs::read_dir(&self.path).is_ok_and(|mut d| d.next().is_none()))
     }
 
-    fn write(&self, ctx: &Ctx<'_>, bytes: &[u8], mode: u32) -> std::result::Result<(), String> {
+    fn write(&self, ctx: &Ctx<'_>, bytes: &[u8], mode: u32) -> Acted<()> {
         use std::io::Write;
-        let e = |what: &str, err: std::io::Error| format!("cannot {what}: {err}");
-
-        if ctx.sudo {
-            self.parents(ctx)?;
-            // Not next to the destination: being unable to create a file
-            // there is usually the reason the step said sudo. `install`
-            // copies, so nothing here depends on a shared filesystem.
-            let mut tmp = tempfile::NamedTempFile::new().map_err(|x| e("make a temp file", x))?;
-            tmp.write_all(bytes)
-                .map_err(|x| e("write the temp file", x))?;
-            tmp.flush().map_err(|x| e("write the temp file", x))?;
-            set_mode(tmp.path(), 0o600).map_err(|x| e("secure the temp file", x))?;
-            let staged = tmp.into_temp_path();
-
-            let staged_str = staged.display().to_string();
-            let owner = self.owner.as_deref();
-            let group = self.group.as_deref();
-            if let Some(bad) = install_as_root(ctx, &staged_str, &self.path, mode, owner, group) {
-                return Err(describe(bad));
-            }
-            return Ok(());
-        }
-
-        // No sudo: the temp file goes next to the destination, because rename
-        // is only atomic within one filesystem.
-        let parent = Path::new(&self.path).parent();
-        let dir = match parent {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            // A bare relative path has `Some("")` for a parent, which is the
-            // current directory said the long way.
-            _ => Path::new("."),
-        };
-        self.parents(ctx)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)
-            .map_err(|x| e(&format!("make a temp file in {}", dir.display()), x))?;
-        tmp.write_all(bytes)
-            .map_err(|x| e("write the temp file", x))?;
-        tmp.flush().map_err(|x| e("write the temp file", x))?;
-        let staged = tmp.into_temp_path();
-        set_mode(&staged, mode).map_err(|x| e("set the mode", x))?;
+        let mut staged = place::stage(ctx, &self.path)?;
         staged
-            .persist(&self.path)
-            .map_err(|x| format!("cannot place {}: {x}", self.path))?;
-        Ok(())
+            .write_all(bytes)
+            .and_then(|()| staged.flush())
+            .map_err(|e| Failure::new(format!("cannot write the temp file: {e}")))?;
+        let (owner, group) = (self.owner.as_deref(), self.group.as_deref());
+        place::install(ctx, staged, &self.path, mode, owner, group)
     }
 
-    /// Create the directories leading to `path`, at `0755` (spec §6.3).
-    /// `install -D` would do this on the sudo path, but BSD install has no
-    /// -D: two portable calls beat one that works on only half the fleet.
-    fn parents(&self, ctx: &Ctx<'_>) -> std::result::Result<(), String> {
-        let Some(parent) = Path::new(&self.path).parent() else {
-            return Ok(());
-        };
-        if parent.as_os_str().is_empty() {
-            return Ok(());
-        }
-        if ctx.sudo {
-            let dir = parent.display().to_string();
-            // `install -d -m` re-modes a directory that is already there, so
-            // probe as root first and leave an existing parent alone.
-            let there = ctx
-                .as_root(&["test", "-e", &dir])
-                .map_err(|e| format!("cannot run test: {e}"))?;
-            if there.rc == 0 {
-                return Ok(());
-            }
-            return match ctx.perform(&["install", "-d", "-m", "0755", &dir], true) {
-                Some(bad) => Err(describe(bad)),
-                None => Ok(()),
-            };
-        }
-        if parent.exists() {
-            return Ok(());
-        }
-        create_dirs(parent, 0o755).map_err(|e| format!("cannot create {}: {e}", parent.display()))
-    }
-
-    fn make_dir(&self, ctx: &Ctx<'_>, mode: u32) -> std::result::Result<(), String> {
+    fn make_dir(&self, ctx: &Ctx<'_>, mode: u32) -> Acted<()> {
         if ctx.sudo {
             let m = format!("{mode:04o}");
             let mut argv = vec!["install", "-d", "-m", &m];
-            if let Some(o) = &self.owner {
-                argv.extend(["-o", o]);
-            }
-            if let Some(g) = &self.group {
-                argv.extend(["-g", g]);
-            }
+            argv.extend(place::ownership(
+                self.owner.as_deref(),
+                self.group.as_deref(),
+            ));
             argv.push(&self.path);
-            if let Some(bad) = ctx.perform(&argv, true) {
-                return Err(describe(bad));
-            }
-            return Ok(());
+            return ctx.perform(&argv, true);
         }
-        create_dirs(Path::new(&self.path), mode)
-            .map_err(|e| format!("cannot create {}: {e}", self.path))
+        place::create_dirs(Path::new(&self.path), mode)
+            .map_err(|e| Failure::new(format!("cannot create {}: {e}", self.path)))
     }
 
-    fn make_link(&self, ctx: &Ctx<'_>, target: &str) -> std::result::Result<(), String> {
-        self.parents(ctx)?;
+    fn make_link(&self, ctx: &Ctx<'_>, target: &str) -> Acted<()> {
+        place::parents(ctx, &self.path)?;
         if ctx.sudo {
-            if let Some(bad) = ctx.perform(&["ln", "-sfn", target, &self.path], true) {
-                return Err(describe(bad));
-            }
-            return Ok(());
+            return ctx.perform(&["ln", "-sfn", target, &self.path], true);
         }
         // -sfn without a shell: remove whatever is there, then link.
         #[expect(
@@ -866,16 +768,14 @@ impl Spec {
             reason = "removing what may not exist; the symlink below is the operation"
         )]
         let _ = remove_link(&self.path);
-        symlink(target, &self.path).map_err(|e| format!("cannot link {}: {e}", self.path))
+        symlink(target, &self.path)
+            .map_err(|e| Failure::new(format!("cannot link {}: {e}", self.path)))
     }
 
-    fn remove(&self, ctx: &Ctx<'_>, kind: Kind) -> std::result::Result<(), String> {
+    fn remove(&self, ctx: &Ctx<'_>, kind: Kind) -> Acted<()> {
         if ctx.sudo {
             let flag = if self.force { "-rf" } else { "-r" };
-            if let Some(bad) = ctx.perform(&["rm", flag, &self.path], true) {
-                return Err(describe(bad));
-            }
-            return Ok(());
+            return ctx.perform(&["rm", flag, &self.path], true);
         }
         let r = match kind {
             Kind::Dir if self.force => std::fs::remove_dir_all(&self.path),
@@ -883,56 +783,33 @@ impl Spec {
             Kind::Link => remove_link(&self.path),
             _ => std::fs::remove_file(&self.path),
         };
-        r.map_err(|e| format!("cannot remove {}: {e}", self.path))
+        r.map_err(|e| Failure::new(format!("cannot remove {}: {e}", self.path)))
     }
 
-    fn chmod(&self, ctx: &Ctx<'_>, mode: u32) -> std::result::Result<(), String> {
+    fn chmod(&self, ctx: &Ctx<'_>, mode: u32) -> Acted<()> {
         if ctx.sudo {
-            let m = format!("{mode:04o}");
-            if let Some(bad) = ctx.perform(&["chmod", &m, &self.path], true) {
-                return Err(describe(bad));
-            }
-            return Ok(());
+            return ctx.perform(&["chmod", &format!("{mode:04o}"), &self.path], true);
         }
-        set_mode(Path::new(&self.path), mode)
-            .map_err(|e| format!("cannot chmod {}: {e}", self.path))
+        place::set_mode(Path::new(&self.path), mode)
+            .map_err(|e| Failure::new(format!("cannot chmod {}: {e}", self.path)))
     }
 
     /// `owner` and `group` are independent and both require sudo, so there is
     /// no non-sudo path here to write.
-    fn own(&self, ctx: &Ctx<'_>) -> std::result::Result<(), String> {
-        if self.owner.is_none() && self.group.is_none() {
-            return Ok(());
-        }
+    fn own(&self, ctx: &Ctx<'_>) -> Acted<()> {
         let spec = format!(
             "{}:{}",
             self.owner.as_deref().unwrap_or(""),
             self.group.as_deref().unwrap_or("")
         );
-        if let Some(bad) = ctx.perform(&["chown", &spec, &self.path], true) {
-            return Err(describe(bad));
-        }
-        Ok(())
+        ctx.perform(&["chown", &spec, &self.path], true)
     }
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────
 
-fn failed(msg: impl Into<String>) -> Effect {
-    Effect::fail(msg)
-}
-
 fn blank(s: &str) -> &str {
     if s.is_empty() { "?" } else { s }
-}
-
-/// `perform` already worded the failure; these helpers return a String, so
-/// unwrap it back out rather than inventing a second phrasing.
-fn describe(e: Effect) -> String {
-    match e {
-        Effect::Failed { msg, .. } => msg,
-        _ => "failed".to_string(),
-    }
 }
 
 /// Unified, three lines of context (spec §9.1). Content that is not text gets
@@ -952,76 +829,6 @@ fn diff(old: &str, new: &str, path: &str) -> String {
     } else {
         text
     }
-}
-
-/// Create the target and any missing parents, giving the parents `0755` and
-/// the leaf `mode`.
-///
-/// `create_dir_all` would give every level a umask-derived mode, which is
-/// what §6.3 says modes are not. GNU `install -d -m` already behaves this
-/// way — intermediates are 0755 under any umask, the mode lands on the leaf —
-/// so this is the non-sudo path matching the sudo one rather than a third
-/// rule. Only directories this creates are touched; an existing parent keeps
-/// whatever it has.
-pub(crate) fn create_dirs(path: &Path, leaf_mode: u32) -> std::io::Result<()> {
-    let mut missing = Vec::new();
-    let mut cur = Some(path);
-    // `Path::new("foo").parent()` is `Some("")`, not `None`, and `""` never
-    // exists — so an unguarded walk ends up asking for `create_dir("")`,
-    // which is ENOENT. A bare relative path is odd in a plan but not
-    // forbidden, and it should not crash.
-    while let Some(p) = cur.filter(|p| !p.as_os_str().is_empty() && !p.exists()) {
-        missing.push(p);
-        cur = p.parent();
-    }
-    for (i, dir) in missing.iter().rev().enumerate() {
-        std::fs::create_dir(dir)?;
-        let mode = if i + 1 == missing.len() {
-            leaf_mode
-        } else {
-            0o755
-        };
-        set_mode(dir, mode)?;
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-pub(crate) fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-}
-
-#[cfg(not(unix))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "the unix twin's signature, so six callers are not cfg-split"
-)]
-pub(crate) fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
-    Ok(())
-}
-
-/// Spec §6.3 under sudo: copy a staged file into place as root with its mode,
-/// owner and group in one call. `install` copies, so the staged file need not
-/// share a filesystem with `to`.
-pub(crate) fn install_as_root(
-    ctx: &Ctx<'_>,
-    from: &str,
-    to: &str,
-    mode: u32,
-    owner: Option<&str>,
-    group: Option<&str>,
-) -> Option<Effect> {
-    let mode_arg = format!("{mode:04o}");
-    let mut argv = vec!["install", "-m", &mode_arg];
-    if let Some(o) = owner {
-        argv.extend(["-o", o]);
-    }
-    if let Some(g) = group {
-        argv.extend(["-g", g]);
-    }
-    argv.extend([from, to]);
-    ctx.perform(&argv, true)
 }
 
 #[cfg(unix)]

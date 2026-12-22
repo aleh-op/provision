@@ -806,7 +806,8 @@ target — its bytes, its mode, its owner — runs as root, because a target the
 step needs root to write is usually one it needs root to read:
 `/etc/sudoers.d/*` is `0440 root:root`. Without `sudo: true` a target that
 cannot be read fails the step, naming the path and saying that `sudo: true`
-is how to read it. Under `plan` with no reachable root the step is
+is how to read it. A root probe that sudo refuses, or that is killed, fails
+the step too: it is not a "missing" answer. Under `plan` with no reachable root the step is
 `would run (unprobed)`, exactly as a gate is (§7).
 
 **Writing.** Without sudo: a temp file in the destination's own directory,
@@ -818,6 +819,8 @@ cannot create a file next to the destination at all; it is then placed with
 same-directory rule does not apply there: `install` copies, so nothing depends
 on the two paths sharing a filesystem.
 
+- Ownership is set before the mode, because `chown` clears setuid and setgid
+  on Linux. A step that changes only the owner puts the mode back.
 - Directories under sudo are `install -d -m MODE`, links are `ln -sfn`, and
   removal is `rm -r`. Without sudo the same four operations go through `std`.
 - Plan: unified diff for content changes (`--no-diff` to suppress; secrets
@@ -2014,7 +2017,9 @@ true` is the matching field for a stop from outside, and the two are never
 both set. A step the clock ended before any command ran — the budget was
 already spent, or its `unless` was the thing killed — carries `timed_out`
 with `rc: null`: no command ran, so there is no code to report, and the
-reason the step ended is still the clock. That is the whole of what a CI runner reads per step (§8),
+reason the step ended is still the clock. A typed action is the same: its
+tools are not the step's own command, so one killed inside it carries
+`timed_out` or `interrupted` with `rc: null`. That is the whole of what a CI runner reads per step (§8),
 so it is emitted as each step finishes, never batched:
 
 ```json

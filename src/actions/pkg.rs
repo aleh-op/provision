@@ -6,9 +6,10 @@
 //! later is one row, not a module — which is also why the row carries a
 //! parser function rather than the rest of the file carrying a `match`.
 
-use super::{Ctx, Effect};
+use super::{Acted, Ctx, Effect};
 use crate::config::model::Step;
 use crate::error::Result;
+use crate::report::Failure;
 use crate::template::Engine;
 use minijinja::Value;
 use minijinja::value::ValueKind;
@@ -567,34 +568,34 @@ pub(crate) fn parse(
 // ── the verdict, which asks the row and never switches on it ─────────────
 
 impl Spec {
-    pub(crate) fn plan(&self, ctx: &Ctx<'_>) -> Effect {
+    pub(crate) fn plan(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
         self.reach(ctx, false)
     }
 
-    pub(crate) fn apply(&self, ctx: &Ctx<'_>) -> Effect {
+    pub(crate) fn apply(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
         self.reach(ctx, true)
     }
 
-    fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Effect {
+    fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
         let m = self.manager;
         if which::which(m.bin).is_err() {
-            return Effect::fail(format!("`{}` is not on PATH", m.bin));
+            return Err(Failure::new(format!("`{}` is not on PATH", m.bin)));
         }
         // The backend this host actually resolved to. A plan that named it
         // was told at validate; one that did not is told here, where the
         // manager is no longer a guess about somebody else's machine
         // (spec §6.5).
         if m.rejects_root && ctx.sudo {
-            return Effect::fail(format!(
+            return Err(Failure::new(format!(
                 "`{}` must not run as root; {} refuses to be run under sudo",
                 m.name, m.name
-            ));
+            )));
         }
         if self.cask && m.cask_flag.is_none() {
-            return Effect::fail(format!(
+            return Err(Failure::new(format!(
                 "`cask` does not apply to `{}`; casks are a brew concept",
                 m.name
-            ));
+            )));
         }
         // No unprobed guard here, unlike `file`: the query reads a local
         // database and never escalates, plan never mutates, and
@@ -602,10 +603,7 @@ impl Spec {
         // protect, so plan answers even with a cold credential — the same as
         // `service`, which probes this situation identically.
 
-        let before = match self.installed(ctx) {
-            Ok(map) => map,
-            Err(bad) => return bad,
-        };
+        let before = self.installed(ctx)?;
 
         match self.state {
             State::Present => {
@@ -615,29 +613,18 @@ impl Spec {
                 // floor is work too. It is not missing, so it is upgraded
                 // rather than installed -- the same call `latest` uses, on
                 // that name alone.
-                let stale = match self.below_floor(&before) {
-                    Ok(v) => v,
-                    Err(bad) => return bad,
-                };
+                let stale = self.below_floor(&before)?;
                 if missing.is_empty() && stale.is_empty() {
-                    return Effect::Ok;
+                    return Ok(Effect::Ok);
                 }
                 if act {
-                    if let Err(bad) = self.refresh_cache(ctx) {
-                        return bad;
-                    }
+                    self.refresh_cache(ctx)?;
                     if !missing.is_empty() {
-                        if let Err(bad) = self.run_on(ctx, m.install, &missing) {
-                            return bad;
-                        }
-                        if let Some(bad) = self.verify(ctx, &missing, true) {
-                            return bad;
-                        }
+                        self.run_on(ctx, m.install, &missing)?;
+                        self.verify(ctx, &missing, true)?;
                     }
-                    if !stale.is_empty()
-                        && let Err(bad) = self.run_on(ctx, m.upgrade, &stale)
-                    {
-                        return bad;
+                    if !stale.is_empty() {
+                        self.run_on(ctx, m.upgrade, &stale)?;
                     }
                     // Spec §6.5: the floor is verified after, and failing it
                     // fails the step. `apt-get install -y nodejs` exits 0
@@ -651,9 +638,7 @@ impl Spec {
                         (false, true) => "install",
                         _ => "upgrade",
                     };
-                    if let Some(bad) = self.verify_floor(ctx, ran) {
-                        return bad;
-                    }
+                    self.verify_floor(ctx, ran)?;
                 }
                 let mut what = Vec::new();
                 if !missing.is_empty() {
@@ -662,22 +647,21 @@ impl Spec {
                 if !stale.is_empty() {
                     what.push(format!("upgrade {}", stale.join(" ")));
                 }
-                Effect::Changed(Some(what.join(", ")))
+                Ok(Effect::Changed(Some(what.join(", "))))
             }
             State::Absent => {
                 let present = self.subset(&before, true);
                 if present.is_empty() {
-                    return Effect::Ok;
+                    return Ok(Effect::Ok);
                 }
                 if act {
-                    if let Err(bad) = self.run_on(ctx, m.remove, &present) {
-                        return bad;
-                    }
-                    if let Some(bad) = self.verify(ctx, &present, false) {
-                        return bad;
-                    }
+                    self.run_on(ctx, m.remove, &present)?;
+                    self.verify(ctx, &present, false)?;
                 }
-                Effect::Changed(Some(format!("remove {}", present.join(" "))))
+                Ok(Effect::Changed(Some(format!(
+                    "remove {}",
+                    present.join(" ")
+                ))))
             }
             State::Latest => {
                 let missing = self.subset(&before, false);
@@ -686,34 +670,27 @@ impl Spec {
                     // local database answers, so plan says so rather than
                     // guessing. A missing package is knowable, and reported.
                     return if missing.is_empty() {
-                        Effect::Unknown
+                        Ok(Effect::Unknown)
                     } else {
-                        Effect::Changed(Some(format!("install {}", missing.join(" "))))
+                        Ok(Effect::Changed(Some(format!(
+                            "install {}",
+                            missing.join(" ")
+                        ))))
                     };
                 }
-                if let Err(bad) = self.refresh_cache(ctx) {
-                    return bad;
-                }
+                self.refresh_cache(ctx)?;
                 // Install what is absent before upgrading what is not.
                 // `apt-get install --only-upgrade` silently skips a package
                 // that is not installed, and brew and winget error on one, so
                 // upgrading the whole list would return ok with the missing
                 // package still missing — plan saying `install X` and apply
                 // quietly not doing it.
-                if !missing.is_empty()
-                    && let Err(bad) = self.run_on(ctx, m.install, &missing)
-                {
-                    return bad;
-                }
-                // Spec §6.5's "present after" applies here too. The version
-                // compare below cannot see it: a package missing before and
-                // missing after has no version that moved, so an install that
-                // did nothing read `ok` — every apply, with plan saying
-                // `install` each time.
-                if !missing.is_empty()
-                    && let Some(bad) = self.verify(ctx, &missing, true)
-                {
-                    return bad;
+                if !missing.is_empty() {
+                    self.run_on(ctx, m.install, &missing)?;
+                    // Spec §6.5's "present after" applies here too: a package
+                    // missing before and after has no version that moved, so
+                    // the compare below cannot see it.
+                    self.verify(ctx, &missing, true)?;
                 }
                 let held: Vec<String> = self
                     .names
@@ -721,15 +698,10 @@ impl Spec {
                     .filter(|n| !missing.contains(n))
                     .cloned()
                     .collect();
-                if !held.is_empty()
-                    && let Err(bad) = self.run_on(ctx, m.upgrade, &held)
-                {
-                    return bad;
+                if !held.is_empty() {
+                    self.run_on(ctx, m.upgrade, &held)?;
                 }
-                let after = match self.installed(ctx) {
-                    Ok(map) => map,
-                    Err(bad) => return bad,
-                };
+                let after = self.installed(ctx)?;
                 let moved: Vec<String> = self
                     .names
                     .iter()
@@ -737,9 +709,12 @@ impl Spec {
                     .cloned()
                     .collect();
                 if moved.is_empty() {
-                    Effect::Ok
+                    Ok(Effect::Ok)
                 } else {
-                    Effect::Changed(Some(format!("upgrade {}", moved.join(" "))))
+                    Ok(Effect::Changed(Some(format!(
+                        "upgrade {}",
+                        moved.join(" ")
+                    ))))
                 }
             }
         }
@@ -748,10 +723,7 @@ impl Spec {
     /// Installed names that do not clear the floor (spec §6.5). Empty when
     /// there is no floor. `Err` when a version has no leading number at all,
     /// which the spec makes a failure rather than a guess.
-    fn below_floor(
-        &self,
-        installed: &BTreeMap<String, String>,
-    ) -> std::result::Result<Vec<String>, Effect> {
+    fn below_floor(&self, installed: &BTreeMap<String, String>) -> Acted<Vec<String>> {
         let Some(floor) = &self.floor else {
             return Ok(Vec::new());
         };
@@ -764,7 +736,7 @@ impl Spec {
                 Some(true) => {}
                 Some(false) => out.push(n.clone()),
                 None => {
-                    return Err(Effect::fail(format!(
+                    return Err(Failure::new(format!(
                         "cannot compare `{n}` version `{have}` against `>={}`: no leading number",
                         floor.text
                     )));
@@ -778,12 +750,11 @@ impl Spec {
     /// message names the version it got and the floor it wanted, because
     /// those two numbers are the whole diagnosis -- almost always a missing
     /// repository rather than a wrong plan.
-    fn verify_floor(&self, ctx: &Ctx<'_>, ran: &str) -> Option<Effect> {
-        let floor = self.floor.as_ref()?;
-        let after = match self.installed(ctx) {
-            Ok(map) => map,
-            Err(bad) => return Some(bad),
+    fn verify_floor(&self, ctx: &Ctx<'_>, ran: &str) -> Acted<()> {
+        let Some(floor) = &self.floor else {
+            return Ok(());
         };
+        let after = self.installed(ctx)?;
         let short: Vec<String> = self
             .names
             .iter()
@@ -793,12 +764,12 @@ impl Spec {
             })
             .collect();
         if short.is_empty() {
-            return None;
+            return Ok(());
         }
         // Names the call that actually ran: a package below the floor is
         // upgraded, not installed, and an error should name the command a
         // reader can retype -- the same rule as `verify` above.
-        Some(Effect::fail(format!(
+        Err(Failure::new(format!(
             "{} after `{} {ran}` reported success, below `>={}`",
             short.join(", "),
             self.manager.bin,
@@ -812,19 +783,16 @@ impl Spec {
     /// Debian and installs nothing, `yarn` being a virtual package `cmdtest`
     /// provides, and `dpkg-query` still reports the name absent. Reported as
     /// `changed`, that step never converges: every apply claims the same
-    /// install. `None` when the call did what it said.
-    fn verify(&self, ctx: &Ctx<'_>, names: &[String], want_present: bool) -> Option<Effect> {
-        let after = match self.installed(ctx) {
-            Ok(map) => map,
-            Err(bad) => return Some(bad),
-        };
+    /// install. `Ok` when the call did what it said.
+    fn verify(&self, ctx: &Ctx<'_>, names: &[String], want_present: bool) -> Acted<()> {
+        let after = self.installed(ctx)?;
         let wrong: Vec<&str> = names
             .iter()
             .filter(|n| after.contains_key(key(n)) != want_present)
             .map(String::as_str)
             .collect();
         if wrong.is_empty() {
-            return None;
+            return Ok(());
         }
         let (verb, call) = if want_present {
             ("still not installed", "install")
@@ -834,7 +802,7 @@ impl Spec {
         // Named after the binary, not the row: the row is called `apt` and
         // what ran was `apt-get`, and an error should name the command a
         // reader can retype.
-        Some(Effect::fail(format!(
+        Err(Failure::new(format!(
             "{} {verb} after `{} {}` reported success",
             wrong.join(" "),
             self.manager.bin,
@@ -843,7 +811,7 @@ impl Spec {
     }
 
     /// One query for the whole set (spec §6.5), not one per package.
-    fn installed(&self, ctx: &Ctx<'_>) -> std::result::Result<BTreeMap<String, String>, Effect> {
+    fn installed(&self, ctx: &Ctx<'_>) -> Acted<BTreeMap<String, String>> {
         let m = self.manager;
         let argv = if self.cask {
             m.query_cask.unwrap_or(m.query)
@@ -852,28 +820,20 @@ impl Spec {
         };
         // A query reads a local database and needs no privilege, so it never
         // escalates — the same rule the gates and `service` probes follow.
-        let got = ctx.exec(argv, false).map_err(|e| {
-            Effect::fail(format!("cannot run {}: {e}", argv.first().unwrap_or(&"")))
-        })?;
-        if let Some(bad) = ctx.stopped(&got) {
-            return Err(bad);
-        }
+        let got = ctx.ask(argv, false)?;
         // Every query lists what is installed and names no package, so a
         // non-zero exit is the query failing, not an answer. Its output was
         // parsed anyway: an error with empty stdout read as "nothing
         // installed", and `absent` reported `ok` without removing anything.
         if got.rc != 0 {
             let stderr = got.stderr_text();
-            return Err(Effect::Failed {
-                msg: format!(
-                    "`{}` exited {}: {}",
-                    argv.join(" "),
-                    got.rc,
-                    stderr.lines().next().unwrap_or("")
-                ),
-                detail: stderr,
-                interrupted: false,
-            });
+            return Err(Failure::new(format!(
+                "`{}` exited {}: {}",
+                argv.join(" "),
+                got.rc,
+                stderr.lines().next().unwrap_or("")
+            ))
+            .with_stderr(stderr));
         }
         Ok((m.parse)(&String::from_utf8_lossy(&got.stdout)))
     }
@@ -889,22 +849,17 @@ impl Spec {
     /// Spec §6.5: `update_cache` refreshes once per step, before the first
     /// install or upgrade call. Callers reach it only with work to do, and
     /// `absent` never does.
-    fn refresh_cache(&self, ctx: &Ctx<'_>) -> std::result::Result<(), Effect> {
+    fn refresh_cache(&self, ctx: &Ctx<'_>) -> Acted<()> {
         if self.update_cache
             && let Some(refresh) = self.manager.refresh
         {
-            Self::exec(ctx, refresh)?;
+            ctx.perform(refresh, ctx.sudo)?;
         }
         Ok(())
     }
 
     /// One call for the whole subset (spec §6.5).
-    fn run_on(
-        &self,
-        ctx: &Ctx<'_>,
-        verb: &'static [&'static str],
-        names: &[String],
-    ) -> std::result::Result<(), Effect> {
+    fn run_on(&self, ctx: &Ctx<'_>, verb: &'static [&'static str], names: &[String]) -> Acted<()> {
         let m = self.manager;
         let batches: Vec<&[String]> = if m.one_per_call {
             names.chunks(1).collect()
@@ -923,16 +878,9 @@ impl Spec {
                 }
             }
             argv.extend(batch.iter().map(String::as_str));
-            Self::exec(ctx, &argv)?;
+            ctx.perform(&argv, ctx.sudo)?;
         }
         Ok(())
-    }
-
-    fn exec(ctx: &Ctx<'_>, argv: &[&str]) -> std::result::Result<(), Effect> {
-        match ctx.perform(argv, ctx.sudo) {
-            Some(bad) => Err(bad),
-            None => Ok(()),
-        }
     }
 }
 

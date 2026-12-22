@@ -13,6 +13,7 @@ pub(crate) mod file;
 pub(crate) mod git;
 pub(crate) mod json;
 pub(crate) mod pkg;
+mod place;
 pub(crate) mod service;
 pub(crate) mod template;
 
@@ -20,6 +21,7 @@ use crate::config::model::{self, ActionDoc, Step};
 use crate::error::Result;
 use crate::exec::process;
 use crate::exec::sudo::Sudo;
+use crate::report::Failure;
 use crate::template::Engine;
 use crate::yaml::N;
 use minijinja::Value;
@@ -401,6 +403,10 @@ pub(crate) fn rendered(engine: &Engine, ctx: &Value, raw: bool, src: &str) -> Op
 
 // ── typed actions ─────────────────────────────────────────────────────────
 
+/// What a typed action's operations return. The failure is the one the step
+/// reports, so a kill keeps its flag and a tool keeps its stderr all the way up.
+pub(crate) type Acted<T> = std::result::Result<T, Failure>;
+
 /// What a typed action did, or would do.
 ///
 /// `shell`, `cmd` and `assert` report through an exit code, which is why they
@@ -416,13 +422,6 @@ pub(crate) enum Effect {
     /// Differs. The string is the diff or the metadata delta, if there is one
     /// worth printing.
     Changed(Option<String>),
-    Failed {
-        msg: String,
-        detail: String,
-        /// Ctrl-C, not the step's own fault. Drives the exit code, not the
-        /// glyph.
-        interrupted: bool,
-    },
     /// Could not look: the answer needs a root this run does not have. Plan
     /// only — `apply` proved sudo works before the first step.
     Unprobed,
@@ -464,8 +463,8 @@ pub(crate) struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    pub(crate) fn as_root(&self, argv: &[&str]) -> std::io::Result<process::Raw> {
-        self.exec(argv, true)
+    pub(crate) fn as_root(&self, argv: &[&str]) -> Acted<process::Raw> {
+        self.ask(argv, true)
     }
 
     /// Run a command, escalating only when asked.
@@ -522,82 +521,88 @@ impl Ctx<'_> {
         })
     }
 
-    /// Run a command that does work. `None` means it succeeded.
+    /// Run a command that does work. Any exit but `0` is a failure.
     ///
     /// The message is the **first** non-empty stderr line, not the last:
     /// systemd ends with "See `systemctl status ...`", which is a pointer,
-    /// not a reason. The whole stderr goes to the detail, so the failure
-    /// block shows what happened.
-    pub(crate) fn perform(&self, argv: &[&str], as_root: bool) -> Option<Effect> {
-        let got = match self.exec(argv, as_root) {
-            Ok(g) => g,
-            Err(e) => {
-                return Some(Effect::fail(format!(
-                    "cannot run {}: {e}",
-                    command_name(argv)
-                )));
-            }
-        };
-        if let Some(bad) = self.stopped(&got) {
-            return Some(bad);
-        }
+    /// not a reason. The whole stderr goes to the failure block.
+    pub(crate) fn perform(&self, argv: &[&str], as_root: bool) -> Acted<()> {
+        let got = self.ask(argv, as_root)?;
         if got.rc != 0 {
             let (why, detail) = failure_reason(&got);
-            return Some(Effect::Failed {
-                msg: format!("{} failed: {why}", command_name(argv)),
-                detail,
-                interrupted: false,
-            });
+            return Err(
+                Failure::new(format!("{} failed: {why}", command_name(argv))).with_stderr(detail),
+            );
         }
-        None
+        Ok(())
+    }
+
+    /// Run a command whose exit code is an answer. One that never gave an
+    /// answer — it could not start, or was killed — is a failure.
+    pub(crate) fn ask(&self, argv: &[&str], as_root: bool) -> Acted<process::Raw> {
+        let got = self
+            .exec(argv, as_root)
+            .map_err(|e| Failure::new(format!("cannot run {}: {e}", command_name(argv))))?;
+        self.stopped(&got)?;
+        Ok(got)
+    }
+
+    /// `ask` without root, where a tool that is not installed is `None` rather
+    /// than a failure: plan can still say what apply would try.
+    pub(crate) fn probe(&self, argv: &[&str]) -> Acted<Option<process::Raw>> {
+        let Ok(got) = self.exec(argv, false) else {
+            return Ok(None);
+        };
+        self.stopped(&got)?;
+        Ok(Some(got))
+    }
+
+    /// Whether `path` passes `test <flag>` as root.
+    pub(crate) fn root_test(&self, flag: &str, path: &str) -> Acted<bool> {
+        if self.ask(&["test", flag, path], true)?.rc == 0 {
+            return Ok(true);
+        }
+        self.confirm_root(path)?;
+        Ok(false)
+    }
+
+    /// sudo refusing and a command answering "no" both exit 1, so a "no" about
+    /// `path` counts only while sudo still works.
+    pub(crate) fn confirm_root(&self, path: &str) -> Acted<()> {
+        let got = self.ask(&["true"], true)?;
+        if got.rc == 0 {
+            return Ok(());
+        }
+        Err(
+            Failure::new(format!("cannot read {path} as root: sudo refused"))
+                .with_stderr(got.stderr_text().trim()),
+        )
     }
 
     /// The wording the shell path uses for a command that did not get to
     /// finish, so a `file` step and a `shell` step read the same when the
     /// same thing happened to them.
-    pub(crate) fn stopped(&self, got: &process::Raw) -> Option<Effect> {
+    pub(crate) fn stopped(&self, got: &process::Raw) -> Acted<()> {
         match got.how {
-            process::How::Exited => None,
-            process::How::TimedOut => Some(Effect::Failed {
-                msg: {
-                    let (got, deadline_bound) = self.last.get();
-                    if deadline_bound && got.is_zero() {
-                        // The clock was already out when this command was
-                        // reached, so `exec` declined to spawn it. There is
-                        // no wait to report: reporting one read `deadline
-                        // exceeded after 0ms`, a duration nobody waited and
-                        // the exact wording the shell path rejects
-                        // (`tests/apply.rs`). Its two siblings name the event
-                        // instead — `deadline exceeded before attempt 2/3`
-                        // and `before the step ran` — and this is the third
-                        // (#56).
-                        //
-                        // Both halves of the guard: a step may declare
-                        // `timeout: 0s`, which spawns and is killed at once,
-                        // and that is a step timeout the file does contain.
-                        // Only `exec`'s branch sets a zero duration while
-                        // also blaming the deadline.
-                        "deadline exceeded before the command ran".to_string()
+            process::How::Exited => Ok(()),
+            process::How::Interrupted => Err(Failure::interrupted()),
+            process::How::TimedOut => {
+                let (got_time, deadline_bound) = self.last.get();
+                // `exec` records a zero budget with the deadline to blame only
+                // when it declined to spawn, so there was no wait to name. A
+                // step's own `timeout: 0s` is spawned and killed (#56).
+                let msg = if deadline_bound && got_time.is_zero() {
+                    "deadline exceeded before the command ran".to_string()
+                } else {
+                    let whose = if deadline_bound {
+                        "deadline exceeded"
                     } else {
-                        format!(
-                            "{} after {}",
-                            if deadline_bound {
-                                "deadline exceeded"
-                            } else {
-                                "timed out"
-                            },
-                            crate::report::human(got)
-                        )
-                    }
-                },
-                detail: got.stderr_text(),
-                interrupted: false,
-            }),
-            process::How::Interrupted => Some(Effect::Failed {
-                msg: "interrupted".into(),
-                detail: String::new(),
-                interrupted: true,
-            }),
+                        "timed out"
+                    };
+                    format!("{whose} after {}", crate::report::human(got_time))
+                };
+                Err(Failure::timed_out(msg).with_stderr(got.stderr_text()))
+            }
         }
     }
 
@@ -606,17 +611,6 @@ impl Ctx<'_> {
     /// root to read.
     pub(crate) fn reads_as_root(&self) -> bool {
         self.sudo
-    }
-}
-
-impl Effect {
-    /// A failure with no captured output behind it.
-    pub(crate) fn fail(msg: impl Into<String>) -> Effect {
-        Effect::Failed {
-            msg: msg.into(),
-            detail: String::new(),
-            interrupted: false,
-        }
     }
 }
 
@@ -758,10 +752,11 @@ mod tests {
         let ctx = spent(&sudo, &env);
         let got = ctx.exec(&["sleep", "30"], false).expect("answered");
         assert_eq!(ctx.last.get(), (Duration::ZERO, true));
-        let Some(Effect::Failed { msg, .. }) = ctx.stopped(&got) else {
-            panic!("a killed command is a failure")
-        };
-        assert_eq!(msg, "deadline exceeded before the command ran");
+        let failure = ctx
+            .stopped(&got)
+            .expect_err("a killed command is a failure");
+        assert_eq!(failure.msg, "deadline exceeded before the command ran");
+        assert!(failure.timed_out);
     }
 
     /// The same context with time left spawns for real and records what the
@@ -782,9 +777,7 @@ mod tests {
             deadline_bound,
             "the run's clock was the smaller and the wording has to say so"
         );
-        assert!(
-            ctx.stopped(&got).is_none(),
-            "a command that exited is not a kill"
-        );
+        ctx.stopped(&got)
+            .expect("a command that exited is not a kill");
     }
 }

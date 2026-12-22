@@ -13,9 +13,10 @@
 //! already is, so the sudo rules, the parent creation, the atomic write and
 //! the mode comparison have one implementation and not two.
 
-use super::{Ctx, Effect, file};
+use super::{Acted, Ctx, Effect, file};
 use crate::config::model::Step;
 use crate::error::Result;
+use crate::report::Failure;
 use crate::template::{Engine, expanduser, expanduser_in};
 use crate::yaml::N;
 use minijinja::Value;
@@ -235,24 +236,21 @@ fn render_json(doc: &serde_json::Map<String, J>) -> String {
 // ── probe and apply ───────────────────────────────────────────────────────
 
 impl Spec {
-    pub(crate) fn plan(&self, ctx: &Ctx<'_>) -> Effect {
+    pub(crate) fn plan(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
         self.reach(ctx, false)
     }
 
-    pub(crate) fn apply(&self, ctx: &Ctx<'_>) -> Effect {
+    pub(crate) fn apply(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
         self.reach(ctx, true)
     }
 
-    fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Effect {
+    fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
         // `file`'s rule (§6.3): a target this run cannot read is a verdict
         // plan does not have, not a failure.
         if ctx.sudo && !ctx.root_available {
-            return Effect::Unprobed;
+            return Ok(Effect::Unprobed);
         }
-        let current = match file::probe(&self.path, ctx) {
-            Ok(bytes) => bytes,
-            Err(msg) => return Effect::fail(msg),
-        };
+        let current = file::probe(&self.path, ctx)?;
 
         let (have, keep) = match &current {
             None => (serde_json::Map::new(), None),
@@ -264,14 +262,17 @@ impl Spec {
                     // state provision did not put there, and preserving that
                     // state is the reason the action exists (§6.11).
                     Ok(other) => {
-                        return Effect::fail(format!(
+                        return Err(Failure::new(format!(
                             "{} is {}, not a JSON object",
                             self.path,
                             shape(&other)
-                        ));
+                        )));
                     }
                     Err(e) => {
-                        return Effect::fail(format!("{} is not valid JSON: {e}", self.path));
+                        return Err(Failure::new(format!(
+                            "{} is not valid JSON: {e}",
+                            self.path
+                        )));
                     }
                 }
             }
@@ -296,19 +297,19 @@ impl Spec {
             .clone()
             .into_file(self.path.clone(), content, None);
         let effect = if act {
-            as_file.apply(ctx)
+            as_file.apply(ctx)?
         } else {
-            as_file.plan(ctx)
+            as_file.plan(ctx)?
         };
 
         // `file` would report its own unified text diff, which would show the
         // reordering of a first write as though it were a change in what the
         // file says. Where the values differ this reports them instead; where
         // only the mode does, `file`'s delta is already the right answer.
-        match (effect, lines.is_empty()) {
+        Ok(match (effect, lines.is_empty()) {
             (Effect::Changed(_), false) => Effect::Changed(Some(lines.join("\n"))),
             (other, _) => other,
-        }
+        })
     }
 }
 

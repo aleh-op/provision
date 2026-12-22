@@ -6,9 +6,10 @@
 //! one step. Directory mode is the only iteration in the language, and it is
 //! not a loop — no `item`, no per-file scope, no user-supplied collection.
 
-use super::{Ctx, Effect, file};
+use super::{Acted, Ctx, Effect, file};
 use crate::config::model::Step;
 use crate::error::Result;
+use crate::report::Failure;
 use crate::template::{Engine, expanduser, expanduser_in};
 use crate::yaml::N;
 use minijinja::Value;
@@ -150,30 +151,31 @@ fn strip_j2(rel: &Path) -> PathBuf {
 // ── probe and apply ───────────────────────────────────────────────────────
 
 impl Spec {
-    pub(crate) fn plan(&self, ctx: &Ctx<'_>) -> (Effect, Option<String>) {
+    pub(crate) fn plan(&self, ctx: &Ctx<'_>) -> Acted<(Effect, Option<String>)> {
         self.reach(ctx, false)
     }
 
-    pub(crate) fn apply(&self, ctx: &Ctx<'_>) -> (Effect, Option<String>) {
+    pub(crate) fn apply(&self, ctx: &Ctx<'_>) -> Acted<(Effect, Option<String>)> {
         self.reach(ctx, true)
     }
 
     /// One line for the whole step, and one diff per changed file underneath,
     /// each headed by its path relative to `src` (spec §6.4).
-    fn reach(&self, ctx: &Ctx<'_>, act: bool) -> (Effect, Option<String>) {
+    fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Acted<(Effect, Option<String>)> {
         if let Some(bad) = self.dest_is_a_file() {
-            return (
-                Effect::fail(format!(
-                    "{bad} exists and is a regular file, not a directory"
-                )),
-                None,
-            );
+            return Err(Failure::new(format!(
+                "{bad} exists and is a regular file, not a directory"
+            )));
         }
 
         let mut changed = 0usize;
         let mut diffs = Vec::new();
         for spec in &self.outputs {
-            match if act { spec.apply(ctx) } else { spec.plan(ctx) } {
+            match if act {
+                spec.apply(ctx)?
+            } else {
+                spec.plan(ctx)?
+            } {
                 Effect::Ok => {}
                 Effect::Changed(detail) => {
                     changed += 1;
@@ -183,19 +185,17 @@ impl Spec {
                         diffs.push(d);
                     }
                 }
-                Effect::Unprobed => return (Effect::Unprobed, None),
-                Effect::Unknown => return (Effect::Unknown, None),
-                failed @ Effect::Failed { .. } => return (failed, None),
+                other @ (Effect::Unprobed | Effect::Unknown) => return Ok((other, None)),
             }
         }
 
         if changed == 0 {
-            return (Effect::Ok, None);
+            return Ok((Effect::Ok, None));
         }
         let note = self
             .tree
             .then(|| format!("{changed} of {}", self.outputs.len()));
-        (Effect::Changed(Some(diffs.join("\n"))), note)
+        Ok((Effect::Changed(Some(diffs.join("\n"))), note))
     }
 
     /// Directory mode needs `dest` to be a directory or absent. Rendering a

@@ -11,7 +11,7 @@
 //! `retry` on an `assert` a readiness gate (spec §6.7) rather than a rerun of
 //! something already deemed fine.
 
-use crate::actions::{self, Action, Effect, Interpreter};
+use crate::actions::{self, Acted, Action, Effect, Interpreter};
 use crate::config::model::Retry;
 use crate::error::{Diag, Result};
 use crate::exec::process::{self, How, Output, Spawn};
@@ -224,23 +224,11 @@ impl Runner {
                 pause(delay, p.deadline);
             }
             if process::interrupted() {
-                return stopped_between(last, interrupted());
+                return stopped_between(last, Failure::interrupted());
             }
             let Some((timeout, deadline_bound)) = p.budget() else {
                 let msg = format!("deadline exceeded before attempt {attempt}/{attempts}");
-                return stopped_between(
-                    last,
-                    Failure {
-                        msg,
-                        rc: None,
-                        stderr: String::new(),
-                        interrupted: false,
-                        // No command ran, so there is no `rc` to give. The
-                        // clock is still what ended the step, and that is
-                        // the part a runner reads.
-                        timed_out: true,
-                    },
-                );
+                return stopped_between(last, Failure::timed_out(msg));
             };
             let out = self.once(p, timeout, judge)?;
             let fatal = out.how != How::Exited;
@@ -349,7 +337,7 @@ impl Runner {
             // for Ctrl-C, `143` for a TERM — the value the step's
             // `register` already reports, and `interrupted` is what tells
             // it apart from a command that chose to exit `130` itself.
-            // `interrupted()` is kept for the paths where no command of the
+            // `Failure::interrupted` is kept for the paths where no command of the
             // step's ran at all.
             How::Interrupted => Status::Failed(Failure {
                 msg: "interrupted".into(),
@@ -418,13 +406,9 @@ impl Runner {
         // `unless` that ran for two seconds spent two seconds of the run's
         // clock, and the action gets only what is left (spec §8).
         let Some((timeout, deadline_bound)) = p.budget() else {
-            return Err(Stop::Fail(Failure {
-                msg: "deadline exceeded before the step ran".into(),
-                rc: None,
-                stderr: String::new(),
-                interrupted: false,
-                timed_out: true,
-            }));
+            return Err(Stop::Fail(Failure::timed_out(
+                "deadline exceeded before the step ran",
+            )));
         };
         let ctx = actions::Ctx {
             sudo: p.sudo,
@@ -441,63 +425,43 @@ impl Runner {
             // answer: that is what the first one will get.
             last: std::cell::Cell::new((timeout, deadline_bound)),
         };
-        let (effect, mut note) = match &p.action {
-            Action::File(spec) => (
-                if act {
-                    spec.apply(&ctx)
-                } else {
-                    spec.plan(&ctx)
-                },
-                None,
-            ),
-            Action::Json(spec) => (
-                if act {
-                    spec.apply(&ctx)
-                } else {
-                    spec.plan(&ctx)
-                },
-                None,
-            ),
-            Action::Service(spec) => (
-                if act {
-                    spec.apply(&ctx)
-                } else {
-                    spec.plan(&ctx)
-                },
-                None,
-            ),
-            Action::Defaults(spec) => (
-                if act {
-                    spec.apply(&ctx)
-                } else {
-                    spec.plan(&ctx)
-                },
-                None,
-            ),
-            Action::Download(spec) => (
-                if act {
-                    spec.apply(&ctx)
-                } else {
-                    spec.plan(&ctx)
-                },
-                None,
-            ),
-            Action::Git(spec) => (
-                if act {
-                    spec.apply(&ctx)
-                } else {
-                    spec.plan(&ctx)
-                },
-                None,
-            ),
-            Action::Pkg(spec) => (
-                if act {
-                    spec.apply(&ctx)
-                } else {
-                    spec.plan(&ctx)
-                },
-                None,
-            ),
+        let plain = |r: Acted<Effect>| r.map(|e| (e, None));
+        let reached = match &p.action {
+            Action::File(spec) => plain(if act {
+                spec.apply(&ctx)
+            } else {
+                spec.plan(&ctx)
+            }),
+            Action::Json(spec) => plain(if act {
+                spec.apply(&ctx)
+            } else {
+                spec.plan(&ctx)
+            }),
+            Action::Service(spec) => plain(if act {
+                spec.apply(&ctx)
+            } else {
+                spec.plan(&ctx)
+            }),
+            Action::Defaults(spec) => plain(if act {
+                spec.apply(&ctx)
+            } else {
+                spec.plan(&ctx)
+            }),
+            Action::Download(spec) => plain(if act {
+                spec.apply(&ctx)
+            } else {
+                spec.plan(&ctx)
+            }),
+            Action::Git(spec) => plain(if act {
+                spec.apply(&ctx)
+            } else {
+                spec.plan(&ctx)
+            }),
+            Action::Pkg(spec) => plain(if act {
+                spec.apply(&ctx)
+            } else {
+                spec.plan(&ctx)
+            }),
             Action::Template(spec) => {
                 if act {
                     spec.apply(&ctx)
@@ -517,59 +481,30 @@ impl Runner {
             }
         };
 
-        let (mut status, detail) = match effect {
-            Effect::Ok => (Status::Ok, None),
-            Effect::Unknown => (Status::Unknown, None),
-            Effect::Changed(d) => (
-                if act {
-                    Status::Changed
-                } else {
-                    Status::WouldChange
-                },
-                d,
-            ),
-            Effect::Unprobed => (Status::WouldRunUnprobed, None),
-            Effect::Failed {
-                msg,
-                detail,
-                interrupted,
-            } => (
-                Status::Failed(Failure {
-                    msg,
-                    // D30: no command ran, so there is no exit code to
-                    // report. The `1` this used to carry came off the
-                    // synthetic `Output` below, which exists for the
-                    // overrides and is not an exit code anybody should read.
-                    rc: None,
-                    stderr: detail,
-                    interrupted,
-                    timed_out: false,
-                }),
-                None,
-            ),
+        let (mut status, detail, note) = match reached {
+            Ok((Effect::Ok, note)) => (Status::Ok, None, note),
+            Ok((Effect::Unknown, note)) => (Status::Unknown, None, note),
+            Ok((Effect::Changed(d), note)) if act => (Status::Changed, d, note),
+            Ok((Effect::Changed(d), note)) => (Status::WouldChange, d, note),
+            Ok((Effect::Unprobed, _)) => (Status::WouldRunUnprobed, None, None),
+            Err(f) => (Status::Failed(f), None, None),
         };
 
+        let timed_out = matches!(&status, Status::Failed(f) if f.timed_out);
         let out = Output {
             rc: i32::from(status.failed()),
             stdout: String::new(),
             stderr: String::new(),
-            how: How::Exited,
+            how: if timed_out {
+                How::TimedOut
+            } else {
+                How::Exited
+            },
         };
         // The overrides only speak where the action reached a verdict at all.
-        if status.failed() || matches!(status, Status::WouldRunUnprobed) {
-            note = None;
-        }
         if !status.failed() && !matches!(status, Status::WouldRunUnprobed) {
             if judge.failed(&out)? {
-                status = Status::Failed(Failure {
-                    msg: "failed_when".into(),
-                    // D30: `0` here was a failed step reporting that it
-                    // exited successfully. No command ran at all.
-                    rc: None,
-                    stderr: String::new(),
-                    interrupted: false,
-                    timed_out: false,
-                });
+                status = Status::Failed(Failure::new("failed_when"));
             } else if let Some(changed) = judge.changed(&out)? {
                 status = match (changed, act) {
                     (true, true) => Status::Changed,
@@ -665,7 +600,7 @@ impl Runner {
                         timed_out: true,
                     }));
                 }
-                How::Interrupted => return Err(Stop::Fail(interrupted())),
+                How::Interrupted => return Err(Stop::Fail(Failure::interrupted())),
                 How::Exited => {}
             }
         }
@@ -698,23 +633,7 @@ fn gate_context(p: &Prepared) -> Prepared {
 }
 
 fn no_root() -> Failure {
-    Failure {
-        msg: "this step's `unless` needs root and sudo is not available".into(),
-        rc: None,
-        stderr: String::new(),
-        interrupted: false,
-        timed_out: false,
-    }
-}
-
-fn interrupted() -> Failure {
-    Failure {
-        msg: "interrupted".into(),
-        timed_out: false,
-        rc: None,
-        stderr: String::new(),
-        interrupted: true,
-    }
+    Failure::new("this step's `unless` needs root and sudo is not available")
 }
 
 /// Sleep out a retry's `delay`, waking for a stop signal or the run's clock.

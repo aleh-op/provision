@@ -6,7 +6,7 @@
 //! `systemctl` or `launchctl`. A later init system is one more variant and
 //! four more argv lines, not a module.
 
-use super::{Ctx, Effect};
+use super::{Acted, Ctx, Effect};
 use crate::config::model::Step;
 use crate::error::Result;
 use crate::template::Engine;
@@ -164,30 +164,21 @@ impl Backend {
     /// `None` only when the command could not be run at all. An unknown or
     /// inactive unit is `Some(false)`: `is-active` exits 3 for those, which
     /// is an answer. The verdict treats `None` as "not as declared".
-    fn is_active(self, name: &str, ctx: &Ctx<'_>) -> Option<bool> {
-        match self {
+    fn is_active(self, name: &str, ctx: &Ctx<'_>) -> Acted<Option<bool>> {
+        let got = match self {
             Backend::Systemd { user } => {
-                let got = ctx
-                    .exec(&["systemctl", scope_flag(user), "is-active", name], false)
-                    .ok()?;
-                Some(got.rc == 0)
+                ctx.probe(&["systemctl", scope_flag(user), "is-active", name])?
             }
-            Backend::Launchd { user } => {
-                let got = ctx
-                    .exec(&["launchctl", "print", &domain(user, name)], false)
-                    .ok()?;
-                Some(got.rc == 0)
-            }
-        }
+            Backend::Launchd { user } => ctx.probe(&["launchctl", "print", &domain(user, name)])?,
+        };
+        Ok(got.map(|g| g.rc == 0))
     }
 
-    fn is_enabled(self, name: &str, ctx: &Ctx<'_>) -> Option<bool> {
+    fn is_enabled(self, name: &str, ctx: &Ctx<'_>) -> Acted<Option<bool>> {
         match self {
             Backend::Systemd { user } => {
-                let got = ctx
-                    .exec(&["systemctl", scope_flag(user), "is-enabled", name], false)
-                    .ok()?;
-                Some(got.rc == 0)
+                let got = ctx.probe(&["systemctl", scope_flag(user), "is-enabled", name])?;
+                Ok(got.map(|g| g.rc == 0))
             }
             // `print` reports loaded-ness, not enablement, so a unit that is
             // enabled but not yet loaded would read disabled forever — the
@@ -195,17 +186,17 @@ impl Backend {
             // worked. `print-disabled` lists exactly the pair `enable` and
             // `disable` write, and takes a domain rather than a path.
             Backend::Launchd { user } => {
-                let got = ctx
-                    .exec(&["launchctl", "print-disabled", &domain_root(user)], false)
-                    .ok()?;
-                let out = String::from_utf8_lossy(&got.stdout);
-                let line = out.lines().find(|l| l.contains(&format!("\"{name}\"")))?;
-                Some(!line.contains("disabled"))
+                let got = ctx.probe(&["launchctl", "print-disabled", &domain_root(user)])?;
+                Ok(got.and_then(|g| {
+                    let out = String::from_utf8_lossy(&g.stdout);
+                    let line = out.lines().find(|l| l.contains(&format!("\"{name}\"")))?;
+                    Some(!line.contains("disabled"))
+                }))
             }
         }
     }
 
-    fn set_state(self, name: &str, want: Want, ctx: &Ctx<'_>) -> std::result::Result<(), Effect> {
+    fn set_state(self, name: &str, want: Want, ctx: &Ctx<'_>) -> Acted<()> {
         let root = ctx.sudo;
         match self {
             Backend::Systemd { user } => {
@@ -215,27 +206,27 @@ impl Backend {
                     Want::Restarted => "restart",
                     Want::Reloaded => "reload",
                 };
-                run(ctx, &["systemctl", scope_flag(user), verb, name], root)
+                ctx.perform(&["systemctl", scope_flag(user), verb, name], root)
             }
             Backend::Launchd { user } => {
                 let d = domain(user, name);
                 match want {
-                    Want::Started => run(ctx, &["launchctl", "kickstart", &d], root),
+                    Want::Started => ctx.perform(&["launchctl", "kickstart", &d], root),
                     Want::Restarted | Want::Reloaded => {
-                        run(ctx, &["launchctl", "kickstart", "-k", &d], root)
+                        ctx.perform(&["launchctl", "kickstart", "-k", &d], root)
                     }
-                    Want::Stopped => run(ctx, &["launchctl", "bootout", &d], root),
+                    Want::Stopped => ctx.perform(&["launchctl", "bootout", &d], root),
                 }
             }
         }
     }
 
-    fn set_enabled(self, name: &str, on: bool, ctx: &Ctx<'_>) -> std::result::Result<(), Effect> {
+    fn set_enabled(self, name: &str, on: bool, ctx: &Ctx<'_>) -> Acted<()> {
         let root = ctx.sudo;
         match self {
             Backend::Systemd { user } => {
                 let verb = if on { "enable" } else { "disable" };
-                run(ctx, &["systemctl", scope_flag(user), verb, name], root)
+                ctx.perform(&["systemctl", scope_flag(user), verb, name], root)
             }
             // `bootstrap` needs the path to a plist, which a `service` step
             // does not carry — the unit is deployed by a `file` or `template`
@@ -243,7 +234,7 @@ impl Backend {
             // a service target and no path, so that is what this uses.
             Backend::Launchd { user } => {
                 let verb = if on { "enable" } else { "disable" };
-                run(ctx, &["launchctl", verb, &domain(user, name)], root)
+                ctx.perform(&["launchctl", verb, &domain(user, name)], root)
             }
         }
     }
@@ -281,32 +272,25 @@ fn users_uid() -> String {
     String::new()
 }
 
-fn run(ctx: &Ctx<'_>, argv: &[&str], as_root: bool) -> std::result::Result<(), Effect> {
-    match ctx.perform(argv, as_root) {
-        Some(bad) => Err(bad),
-        None => Ok(()),
-    }
-}
-
 // ── the verdict, which never asks which backend it is ─────────────────────
 
 impl Spec {
-    pub(crate) fn plan(&self, ctx: &Ctx<'_>) -> Effect {
+    pub(crate) fn plan(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
         self.reach(ctx, false)
     }
 
-    pub(crate) fn apply(&self, ctx: &Ctx<'_>) -> Effect {
+    pub(crate) fn apply(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
         self.reach(ctx, true)
     }
 
-    fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Effect {
+    fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
         let mut changes = Vec::new();
 
         if let Some(want) = self.state {
             let needed = if want.always_changes() {
                 true
             } else {
-                let active = self.backend.is_active(&self.name, ctx);
+                let active = self.backend.is_active(&self.name, ctx)?;
                 match want {
                     Want::Started => active != Some(true),
                     Want::Stopped => active != Some(false),
@@ -315,30 +299,30 @@ impl Spec {
             };
             if needed {
                 changes.push(format!("{} {}", verb_of(want), self.name));
-                if act && let Err(bad) = self.backend.set_state(&self.name, want, ctx) {
-                    return bad;
+                if act {
+                    self.backend.set_state(&self.name, want, ctx)?;
                 }
             }
         }
 
         if let Some(want) = self.enabled {
-            let have = self.backend.is_enabled(&self.name, ctx);
+            let have = self.backend.is_enabled(&self.name, ctx)?;
             if have != Some(want) {
                 changes.push(format!(
                     "{} {}",
                     if want { "enable" } else { "disable" },
                     self.name
                 ));
-                if act && let Err(bad) = self.backend.set_enabled(&self.name, want, ctx) {
-                    return bad;
+                if act {
+                    self.backend.set_enabled(&self.name, want, ctx)?;
                 }
             }
         }
 
         if changes.is_empty() {
-            Effect::Ok
+            Ok(Effect::Ok)
         } else {
-            Effect::Changed(Some(changes.join("\n")))
+            Ok(Effect::Changed(Some(changes.join("\n"))))
         }
     }
 }
