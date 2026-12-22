@@ -1293,8 +1293,46 @@ defaults:
   with `defaults write domain key -<type> value`; equal is `ok`.
 - `type` is required: `defaults` stores and prints values by type, and a
   `true` written as a string is a different key from one written as a bool.
-- **Only these four types.** `array` and `dict` are deferred with a reopen
-  condition (plan.md); the one array in the fleet stays in shell.
+- **Only these four types.** `array` and `dict` as whole values are deferred
+  with a reopen condition (plan.md); the one array in the fleet stays in
+  shell.
+- **One entry of a dict is declared with `entry` (#131).** With `entry`,
+  `key` names a dict and the step is about that one entry of it; `type` and
+  `value` describe the entry, under the same four types and the same
+  normalization.
+
+  ```yaml
+  defaults:
+    domain: com.larian.bg3
+    key: NSUserKeyEquivalents
+    entry: "Quit Baldur's Gate 3"
+    type: string
+    value: "@~^q"
+  ```
+
+  - **State is "the entry holds `value` under `type`."** Other entries of the
+    dict are not this step's and are never touched: the write is `defaults
+    write domain key -dict-add entry -<type> value`, which adds or replaces
+    the one entry. A key that does not exist yet is created as a dict.
+  - **Read back structurally, not from `defaults read`'s text.** The domain
+    is exported (`defaults export domain <tmp>`), what the key holds asked
+    (`plutil -type <key>`), the key extracted (`plutil -extract <key> xml1`)
+    and converted to JSON (`plutil -convert json`), and the entry compared
+    as a JSON value: a bool as `true`/`false`,
+    numbers numerically, a string byte-for-byte. `defaults read` prints a
+    dict in the old-style plist format, whose quoting depends on the
+    characters in the entry; that is the fragility the issue is about. The
+    whole domain is not converted to JSON in one call because `plutil`
+    refuses it when any value elsewhere in the domain is `data` or a date.
+    A `.` in `key` is escaped as `\.` for `plutil`'s keypath.
+  - **A key that holds something other than a dict fails** at plan and
+    apply, naming what it holds. `-dict-add` would replace that value, which
+    is a bigger change than one entry, and the step did not ask for it. A
+    dict whose contents cannot be converted to JSON (it holds `data` or a
+    date) fails the same way.
+  - Plan: `<domain> <key>[<entry>] <old> → <new>`, `(unset)` for an entry
+    or key that is not there.
+  - `current_host` applies to the export as to the read and the write.
 - Not macOS: **fails** at apply, `unknown` at plan, and under
   `validate --strict` a `defaults` step with no `when` naming the os is an
   **error**, the way an ungated `shell` is (D3). Strict has one severity;

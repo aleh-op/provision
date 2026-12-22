@@ -1,0 +1,34 @@
+---
+# §6.10's dict entries (#131), against a scratch plist like
+# `defaults_scratch.yml`. Two entries of one dict, so the second step proves
+# `-dict-add` left the first alone; a dotted key, so the keypath escape is
+# exercised; an entry title with an apostrophe and a non-ASCII character.
+description: defaults dict entries against a scratch domain
+
+steps:
+  - vars:
+      plist: "{{ env.PROVISION_SCRATCH }}/provision-entry"
+
+  - name: First entry
+    defaults:
+      domain: "{{ plist }}"
+      key: NSUserKeyEquivalents
+      entry: "Quit Baldur's Gate 3"
+      type: string
+      value: "@~^q"
+
+  - name: Second entry
+    defaults:
+      domain: "{{ plist }}"
+      key: NSUserKeyEquivalents
+      entry: "Save As…"
+      type: string
+      value: "@S"
+
+  - name: Dotted key
+    defaults:
+      domain: "{{ plist }}"
+      key: com.example.dotted.key
+      entry: flag
+      type: bool
+      value: true

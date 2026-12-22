@@ -58,6 +58,9 @@ pub(crate) struct Spec {
     pub key: String,
     pub kind: Type,
     pub value: String,
+    /// One entry of the dict `key` names (§6.10, #131). `kind` and `value`
+    /// are then the entry's.
+    pub entry: Option<String>,
     pub current_host: bool,
     /// Taken from the `os` fact at parse time. §6.10 wants a verdict, not a
     /// parse error: apply fails and plan says `unknown`.
@@ -111,6 +114,20 @@ pub(crate) fn parse(
     };
     let value = normalize(kind, text, value_at)?;
 
+    // Not trimmed: an entry is a menu title or similar, matched exactly.
+    let entry = match body.get("entry") {
+        Some(n) => {
+            let Some(e) = render(&n.as_scalar_string()?) else {
+                return Ok(None);
+            };
+            if e.is_empty() {
+                return Err(n.err("`entry` is empty"));
+            }
+            Some(e)
+        }
+        None => None,
+    };
+
     let current_host = match body.get("current_host") {
         Some(n) => n.as_bool()?,
         None => false,
@@ -136,6 +153,7 @@ pub(crate) fn parse(
         key,
         kind,
         value,
+        entry,
         current_host,
         macos,
     }))
@@ -214,6 +232,53 @@ pub(crate) fn matches(kind: Type, have: Option<&str>, want: &str) -> bool {
     }
 }
 
+/// A dict entry, as JSON, against what the step declared (§6.10, #131).
+/// `None` is an entry, or a whole key, that is not there.
+#[expect(
+    clippy::float_cmp,
+    reason = "as in `matches`: the stored value is this one or it is not"
+)]
+pub(crate) fn entry_matches(kind: Type, have: Option<&serde_json::Value>, want: &str) -> bool {
+    let Some(have) = have else {
+        return false;
+    };
+    match kind {
+        Type::Bool => have.as_bool() == Some(want == "true"),
+        Type::Int => have.as_i64().is_some() && have.as_i64() == want.parse().ok(),
+        Type::Float => match (have.as_f64(), want.parse::<f64>()) {
+            (Some(a), Ok(b)) => a == b,
+            _ => false,
+        },
+        Type::Str => have.as_str() == Some(want),
+    }
+}
+
+/// The entry named `entry` in `json`, the dict `plutil -convert json`
+/// printed. `Err` says what the key holds when it is not a dict.
+pub(crate) fn entry_in(
+    json: &str,
+    entry: &str,
+) -> std::result::Result<Option<serde_json::Value>, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("cannot read the dict back: {e}"))?;
+    let serde_json::Value::Object(mut m) = v else {
+        let what = match v {
+            serde_json::Value::Array(_) => "an array",
+            serde_json::Value::String(_) => "a string",
+            serde_json::Value::Number(_) => "a number",
+            serde_json::Value::Bool(_) => "a bool",
+            _ => "a value",
+        };
+        return Err(format!("holds {what}, not a dict"));
+    };
+    Ok(m.remove(entry))
+}
+
+/// `plutil`'s keypath splits on `.`, and `\.` is a literal one.
+fn keypath(key: &str) -> String {
+    key.replace('.', "\\.")
+}
+
 // ── the verdict ───────────────────────────────────────────────────────────
 
 impl Spec {
@@ -236,6 +301,10 @@ impl Spec {
             return Effect::fail("`defaults` runs on macOS only");
         }
 
+        if let Some(entry) = self.entry.as_deref() {
+            return self.reach_entry(ctx, act, entry);
+        }
+
         let have = self.read(ctx);
         if matches(self.kind, have.as_deref(), &self.value) {
             return Effect::Ok;
@@ -250,6 +319,117 @@ impl Spec {
             have.as_deref().map_or("(unset)", str::trim),
             self.value
         )))
+    }
+
+    fn reach_entry(&self, ctx: &Ctx<'_>, act: bool, entry: &str) -> Effect {
+        let have = match self.read_dict(ctx) {
+            Ok(None) => None,
+            Ok(Some(json)) => match entry_in(&json, entry) {
+                Ok(v) => v,
+                Err(what) => {
+                    return Effect::fail(format!("{} {} {what}", self.domain, self.key));
+                }
+            },
+            Err(bad) => return bad,
+        };
+        if entry_matches(self.kind, have.as_ref(), &self.value) {
+            return Effect::Ok;
+        }
+        if act && let Some(bad) = ctx.perform(&self.write_entry_argv(entry), false) {
+            return bad;
+        }
+        let old = match &have {
+            None => "(unset)".to_string(),
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(v) => v.to_string(),
+        };
+        Effect::Changed(Some(format!(
+            "{} {}[{entry}] {old} → {}",
+            self.domain, self.key, self.value
+        )))
+    }
+
+    /// The dict `key` holds, as JSON; `Ok(None)` when the key is not there.
+    /// Export, extract, convert — the domain as a whole is not converted,
+    /// because `plutil` refuses it when any value in it is `data` or a date.
+    fn read_dict(&self, ctx: &Ctx<'_>) -> std::result::Result<Option<String>, Effect> {
+        let tmp = |what: &str| {
+            tempfile::NamedTempFile::new()
+                .map_err(|e| Effect::fail(format!("cannot make a temp file for the {what}: {e}")))
+        };
+        let (domain_file, key_file) = (tmp("domain")?, tmp("key")?);
+        let domain_path = domain_file.path().display().to_string();
+        let key_path = key_file.path().display().to_string();
+
+        let mut export = vec!["defaults"];
+        if self.current_host {
+            export.push("-currentHost");
+        }
+        export.extend(["export", &self.domain, &domain_path]);
+        match ctx.exec(&export, false) {
+            Ok(g) if g.rc == 0 => {}
+            _ => return Err(Effect::fail(format!("cannot export {}", self.domain))),
+        }
+
+        let path = keypath(&self.key);
+        // Non-zero for a keypath with no value: the key is not there, and
+        // `-dict-add` creates it. Asked first because a bare scalar does not
+        // convert to JSON, and that failure would blame the wrong thing.
+        let held = match ctx.exec(&["plutil", "-type", &path, &domain_path], false) {
+            Ok(g) if g.rc == 0 => String::from_utf8_lossy(&g.stdout).trim().to_string(),
+            _ => return Ok(None),
+        };
+        if held != "dictionary" {
+            return Err(Effect::fail(format!(
+                "{} {} holds a {held}, not a dict",
+                self.domain, self.key
+            )));
+        }
+
+        let extract = [
+            "plutil",
+            "-extract",
+            &path,
+            "xml1",
+            "-o",
+            &key_path,
+            &domain_path,
+        ];
+        match ctx.exec(&extract, false) {
+            Ok(g) if g.rc == 0 => {}
+            _ => {
+                return Err(Effect::fail(format!(
+                    "cannot extract {} {}",
+                    self.domain, self.key
+                )));
+            }
+        }
+
+        let convert = ["plutil", "-convert", "json", "-o", "-", &key_path];
+        match ctx.exec(&convert, false) {
+            Ok(g) if g.rc == 0 => Ok(Some(String::from_utf8_lossy(&g.stdout).into_owned())),
+            _ => Err(Effect::fail(format!(
+                "{} {} cannot be read as JSON: an entry in it is `data` or a date",
+                self.domain, self.key
+            ))),
+        }
+    }
+
+    fn write_entry_argv<'a>(&'a self, entry: &'a str) -> Vec<&'a str> {
+        let mut argv = vec!["defaults"];
+        if self.current_host {
+            argv.push("-currentHost");
+        }
+        argv.extend([
+            "write",
+            &self.domain,
+            &self.key,
+            "-dict-add",
+            entry,
+            self.kind.flag(),
+            &self.value,
+        ]);
+        argv
     }
 
     /// `None` when the key does not exist, which is what `defaults read`
@@ -338,6 +518,49 @@ mod tests {
         assert!(matches(Type::Str, Some("  foo\n"), "  foo"));
         assert!(!matches(Type::Str, Some("  foo\n"), "foo"));
         assert!(matches(Type::Str, Some("foo\n\n"), "foo\n"));
+    }
+
+    // #131: what `plutil -convert json` printed for an NSUserKeyEquivalents
+    // dict, entries compared as JSON values by the step's type.
+    #[test]
+    fn a_dict_entry_is_found_and_compared_by_type() {
+        let json = r#"{"Quit Baldur's Gate 3":"@~^q","Other":"@w","Flag":true,"N":2,"F":0.5}"#;
+        let quit = entry_in(json, "Quit Baldur's Gate 3").unwrap();
+        assert!(entry_matches(Type::Str, quit.as_ref(), "@~^q"));
+        assert!(!entry_matches(Type::Str, quit.as_ref(), "@q"));
+        let flag = entry_in(json, "Flag").unwrap();
+        assert!(entry_matches(Type::Bool, flag.as_ref(), "true"));
+        assert!(!entry_matches(Type::Str, flag.as_ref(), "true"));
+        let n = entry_in(json, "N").unwrap();
+        assert!(entry_matches(Type::Int, n.as_ref(), "2"));
+        assert!(!entry_matches(Type::Str, n.as_ref(), "2"));
+        let f = entry_in(json, "F").unwrap();
+        assert!(entry_matches(Type::Float, f.as_ref(), "5e-1"));
+        assert!(!entry_matches(Type::Int, f.as_ref(), "0"));
+    }
+
+    #[test]
+    fn a_missing_entry_is_a_change() {
+        let missing = entry_in(r#"{"Other":"@w"}"#, "Quit").unwrap();
+        assert_eq!(missing, None);
+        assert!(!entry_matches(Type::Str, missing.as_ref(), ""));
+    }
+
+    #[test]
+    fn a_key_that_is_not_a_dict_says_what_it_holds() {
+        assert_eq!(
+            entry_in(r#"["a"]"#, "x").unwrap_err(),
+            "holds an array, not a dict"
+        );
+    }
+
+    #[test]
+    fn a_dot_in_the_key_is_literal_to_plutil() {
+        assert_eq!(
+            keypath("com.apple.sound.beep.flash"),
+            r"com\.apple\.sound\.beep\.flash"
+        );
+        assert_eq!(keypath("NSUserKeyEquivalents"), "NSUserKeyEquivalents");
     }
 
     #[test]
