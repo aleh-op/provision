@@ -1036,7 +1036,13 @@ fn is_identifier(s: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// The expression fields, which compile as expressions rather than templates.
+/// `assert: {expr: …}`, which no other action has.
+pub(crate) fn assert_expr<'a>(step: &Step<'a>) -> Option<N<'a>> {
+    (step.key == "assert")
+        .then(|| step.body.get("expr"))
+        .flatten()
+}
+
 /// Every modifier node that may hold a template, for a caller that needs to
 /// know what a step reads. `register` and `tags` are excluded: both are names
 /// the plan writes, not values it reads.
@@ -1060,8 +1066,10 @@ pub(crate) fn modifier_nodes<'a>(step: &Step<'a>) -> Vec<N<'a>> {
     .collect()
 }
 
+/// The fields that compile as expressions rather than templates.
 pub(crate) fn expression_fields<'a>(step: &Step<'a>) -> Vec<N<'a>> {
     [
+        assert_expr(step),
         step.mods.when,
         step.mods.changed_when,
         step.mods.failed_when,

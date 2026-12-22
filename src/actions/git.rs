@@ -9,9 +9,10 @@
 //! without it an annotated tag compares unequal forever, which looks exactly
 //! like working, just always converging.
 
-use super::{Ctx, Effect};
+use super::{Acted, Ctx, Effect, place};
 use crate::config::model::Step;
 use crate::error::Result;
+use crate::report::Failure;
 use crate::template::{Engine, expanduser_in};
 use minijinja::Value;
 use std::path::Path;
@@ -138,57 +139,67 @@ pub(crate) fn parse(
 // ── asking the repository ─────────────────────────────────────────────────
 
 impl Spec {
-    /// `git -C <dest> …`, captured. `None` means git could not be run at all.
-    fn git(&self, ctx: &Ctx<'_>, args: &[&str]) -> Option<crate::exec::process::Raw> {
+    /// `git -C <dest> …`, captured.
+    fn git(&self, ctx: &Ctx<'_>, args: &[&str]) -> Acted<crate::exec::process::Raw> {
         let mut argv = vec!["git", "-C", self.dest.as_str()];
         argv.extend_from_slice(args);
-        ctx.exec(&argv, ctx.sudo).ok()
+        ctx.ask(&argv, ctx.sudo)
+    }
+
+    /// `git -C <dest> …` that does work.
+    fn run(&self, ctx: &Ctx<'_>, args: &[&str]) -> Acted<()> {
+        let mut argv = vec!["git", "-C", self.dest.as_str()];
+        argv.extend_from_slice(args);
+        ctx.perform(&argv, ctx.sudo)
     }
 
     /// The first line of stdout, when the command succeeded.
-    fn ask(&self, ctx: &Ctx<'_>, args: &[&str]) -> Option<String> {
+    fn ask(&self, ctx: &Ctx<'_>, args: &[&str]) -> Acted<Option<String>> {
         let got = self.git(ctx, args)?;
-        if got.rc != 0 {
-            return None;
-        }
         let text = String::from_utf8_lossy(&got.stdout);
-        let line = text.lines().next()?.trim();
-        (!line.is_empty()).then(|| line.to_string())
+        let line = text.lines().next().unwrap_or("").trim();
+        Ok((got.rc == 0 && !line.is_empty()).then(|| line.to_string()))
     }
 
-    fn succeeds(&self, ctx: &Ctx<'_>, args: &[&str]) -> bool {
-        self.git(ctx, args).is_some_and(|g| g.rc == 0)
+    fn succeeds(&self, ctx: &Ctx<'_>, args: &[&str]) -> Acted<bool> {
+        Ok(self.git(ctx, args)?.rc == 0)
+    }
+
+    /// The commit `name` peels to, if this checkout knows it.
+    fn commit(&self, ctx: &Ctx<'_>, name: &str) -> Acted<Option<String>> {
+        self.ask(ctx, &["rev-parse", "--verify", "--quiet", &peel(name)])
+    }
+
+    fn knows(&self, ctx: &Ctx<'_>, reference: &str) -> Acted<bool> {
+        self.succeeds(ctx, &["rev-parse", "--verify", "--quiet", reference])
     }
 
     /// Ask the repository what this ref is. Tags first: a name that is both a
     /// tag and a branch is a tag here, and §6.8 says the tag is what
     /// `rev-parse --verify refs/tags/<ref>` finds.
-    fn kind(&self, ctx: &Ctx<'_>) -> Kind {
+    fn kind(&self, ctx: &Ctx<'_>) -> Acted<Kind> {
         let Some(want) = self.reference.as_deref() else {
             // No ref is the remote's default branch, which is a branch.
-            return Kind::Branch;
+            return Ok(Kind::Branch);
         };
-        if self.succeeds(ctx, &["rev-parse", "--verify", "--quiet", &tag_ref(want)]) {
-            return Kind::Pinned;
+        if self.knows(ctx, &tag_ref(want))? {
+            return Ok(Kind::Pinned);
         }
-        if self.succeeds(
-            ctx,
-            &["rev-parse", "--verify", "--quiet", &remote_ref(want)],
-        ) {
-            return Kind::Branch;
+        if self.knows(ctx, &remote_ref(want))? {
+            return Ok(Kind::Branch);
         }
         // Not a tag and not a remote branch, but resolvable: a sha, or a
         // local branch someone made. `--verify <x>^{commit}` answers both and
         // rejects a name that means nothing.
-        if self.succeeds(ctx, &["rev-parse", "--verify", "--quiet", &peel(want)]) {
-            // A local branch by that name is still a branch: it tracks
-            // something that can move under it.
-            if self.succeeds(ctx, &["rev-parse", "--verify", "--quiet", &head_ref(want)]) {
-                return Kind::Branch;
-            }
-            return Kind::Pinned;
+        if !self.knows(ctx, &peel(want))? {
+            return Ok(Kind::Unresolved);
         }
-        Kind::Unresolved
+        // A local branch by that name is still a branch: it tracks something
+        // that can move under it.
+        if self.knows(ctx, &head_ref(want))? {
+            return Ok(Kind::Branch);
+        }
+        Ok(Kind::Pinned)
     }
 
     /// The branch this step is about: the named one, or the remote's default.
@@ -197,12 +208,12 @@ impl Spec {
     /// A checkout made before that symref existed has none, and the branch
     /// checked out now is the only offline answer left — asking the remote
     /// would be the network call plan promised not to make.
-    fn branch(&self, ctx: &Ctx<'_>) -> Option<String> {
+    fn branch(&self, ctx: &Ctx<'_>) -> Acted<Option<String>> {
         if let Some(name) = self.reference.clone() {
-            return Some(name);
+            return Ok(Some(name));
         }
-        if let Some(full) = self.ask(ctx, &["rev-parse", "--abbrev-ref", "origin/HEAD"]) {
-            return Some(full.trim_start_matches("origin/").to_string());
+        if let Some(full) = self.ask(ctx, &["rev-parse", "--abbrev-ref", "origin/HEAD"])? {
+            return Ok(Some(full.trim_start_matches("origin/").to_string()));
         }
         self.ask(ctx, &["rev-parse", "--abbrev-ref", "HEAD"])
     }
@@ -236,169 +247,137 @@ fn short(sha: &str) -> &str {
 // ── the verdict ───────────────────────────────────────────────────────────
 
 impl Spec {
-    pub(crate) fn plan(&self, ctx: &Ctx<'_>) -> Effect {
+    pub(crate) fn plan(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
         self.reach(ctx, false)
     }
 
-    pub(crate) fn apply(&self, ctx: &Ctx<'_>) -> Effect {
+    pub(crate) fn apply(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
         self.reach(ctx, true)
     }
 
-    fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Effect {
+    fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
         if ctx.sudo && !ctx.root_available {
-            return Effect::Unprobed;
+            return Ok(Effect::Unprobed);
         }
         // Spec §6.8: git comes from PATH, and its absence is said plainly
         // rather than surfacing as a failed `rev-parse` nobody asked for.
         if ctx.exec(&["git", "--version"], false).is_err() {
-            return Effect::fail("`git` is not on PATH");
+            return Err(Failure::new("`git` is not on PATH"));
         }
 
-        if !self.exists(ctx) {
+        if !self.exists(ctx)? {
             return self.clone_fresh(ctx, act);
         }
-        if !self.succeeds(ctx, &["rev-parse", "--git-dir"]) {
-            return Effect::fail(format!("{} exists and is not a git repository", self.dest));
+        if !self.succeeds(ctx, &["rev-parse", "--git-dir"])? {
+            return Err(Failure::new(format!(
+                "{} exists and is not a git repository",
+                self.dest
+            )));
         }
         // Spec §6.8: fails, never resets. Both checks come before anything
         // that could move HEAD.
-        let moved = match self.guard(ctx) {
-            Ok(moved) => moved,
-            Err(bad) => return bad,
-        };
-        let Some(old) = moved else {
+        let Some(old) = self.guard(ctx)? else {
             return self.converge(ctx, act);
         };
-        if act
-            && let Some(bad) = ctx.perform(
-                &[
-                    "git", "-C", &self.dest, "remote", "set-url", "origin", &self.repo,
-                ],
-                ctx.sudo,
-            )
-        {
-            return bad;
+        if act {
+            self.run(ctx, &["remote", "set-url", "origin", &self.repo])?;
         }
-        repointed(self.converge(ctx, act), &old, &self.repo)
+        Ok(repointed(self.converge(ctx, act)?, &old, &self.repo))
     }
 
-    fn converge(&self, ctx: &Ctx<'_>, act: bool) -> Effect {
-        match self.kind(ctx) {
-            Kind::Pinned => self.converge_pinned(ctx, act),
-            Kind::Branch => self.converge_branch(ctx, act),
+    fn converge(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
+        let mut kind = self.kind(ctx)?;
+        if kind == Kind::Unresolved {
             // Nothing on disk answers this, and resolving it is a network
             // call. Plan does not make one (§6.5's rule for `latest`); apply
             // fetches and asks again.
-            Kind::Unresolved => {
-                if !act {
-                    return Effect::Unknown;
-                }
-                if let Some(bad) = self.fetch(ctx) {
-                    return bad;
-                }
-                match self.kind(ctx) {
-                    Kind::Pinned => self.converge_pinned(ctx, act),
-                    Kind::Branch => self.converge_branch(ctx, act),
-                    Kind::Unresolved => Effect::fail(format!(
-                        "{} names no tag, branch or commit in {}",
-                        self.reference.as_deref().unwrap_or("HEAD"),
-                        self.repo
-                    )),
-                }
+            if !act {
+                return Ok(Effect::Unknown);
             }
+            self.fetch(ctx)?;
+            kind = self.kind(ctx)?;
+        }
+        match kind {
+            Kind::Pinned => self.converge_pinned(ctx, act),
+            Kind::Branch => self.converge_branch(ctx, act),
+            Kind::Unresolved => Err(Failure::new(format!(
+                "{} names no tag, branch or commit in {}",
+                self.reference.as_deref().unwrap_or("HEAD"),
+                self.repo
+            ))),
         }
     }
 
-    fn exists(&self, ctx: &Ctx<'_>) -> bool {
+    fn exists(&self, ctx: &Ctx<'_>) -> Acted<bool> {
         if ctx.sudo {
-            return ctx
-                .as_root(&["test", "-e", &self.dest])
-                .is_ok_and(|g| g.rc == 0);
+            return ctx.root_test("-e", &self.dest);
         }
-        Path::new(&self.dest).exists()
-    }
-
-    /// A `dest` whose `origin` is a different repository is not this step's
-    /// checkout, and converging it would mean rewriting someone else's.
-    fn origin_url(&self, ctx: &Ctx<'_>) -> Option<String> {
-        self.ask(ctx, &["remote", "get-url", "origin"])
+        Ok(Path::new(&self.dest).exists())
     }
 
     /// The two conditions §6.8 fails on, asked before anything moves.
     /// `Ok(Some(url))` is an origin listed in `previous_repos`, to repoint.
-    fn guard(&self, ctx: &Ctx<'_>) -> std::result::Result<Option<String>, Effect> {
-        let moved = match self.origin_url(ctx) {
-            Some(url) if same_repo(&url, &self.repo) => None,
-            Some(url) if self.previous_repos.iter().any(|p| same_repo(&url, p)) => Some(url),
-            Some(url) => {
-                return Err(Effect::fail(format!(
-                    "{} has origin {url}, not {} — if the repository moved, list {url} \
-                     in `previous_repos`; otherwise point `dest` elsewhere",
-                    self.dest, self.repo
-                )));
-            }
-            None => {
-                return Err(Effect::fail(format!("{} has no `origin`", self.dest)));
-            }
+    fn guard(&self, ctx: &Ctx<'_>) -> Acted<Option<String>> {
+        let Some(url) = self.ask(ctx, &["remote", "get-url", "origin"])? else {
+            return Err(Failure::new(format!("{} has no `origin`", self.dest)));
         };
+        let current = same_repo(&url, &self.repo);
+        if !current && !self.previous_repos.iter().any(|p| same_repo(&url, p)) {
+            return Err(Failure::new(format!(
+                "{} has origin {url}, not {} — if the repository moved, list {url} \
+                 in `previous_repos`; otherwise point `dest` elsewhere",
+                self.dest, self.repo
+            )));
+        }
         // Tracked modifications only. The guard exists so provision does not
         // throw away work it did not do, and a checkout cannot destroy an
         // untracked file — if one genuinely collides with the target ref, git
         // refuses the checkout itself and says so better than this could.
-        let dirty = self
-            .git(ctx, &["status", "--porcelain", "--untracked-files=no"])
-            .is_some_and(|g| g.rc == 0 && !g.stdout.iter().all(u8::is_ascii_whitespace));
-        if dirty {
-            return Err(Effect::fail(format!(
+        let status = self.git(ctx, &["status", "--porcelain", "--untracked-files=no"])?;
+        if status.rc != 0 {
+            return Err(
+                Failure::new(format!("cannot read the status of {}", self.dest))
+                    .with_stderr(status.stderr_text().trim()),
+            );
+        }
+        if !status.stdout.iter().all(u8::is_ascii_whitespace) {
+            return Err(Failure::new(format!(
                 "{} has uncommitted changes; provision will not discard them",
                 self.dest
             )));
         }
-        Ok(moved)
+        Ok((!current).then_some(url))
     }
 
-    fn head(&self, ctx: &Ctx<'_>) -> Option<String> {
-        self.ask(ctx, &["rev-parse", "HEAD"])
+    fn head(&self, ctx: &Ctx<'_>) -> Acted<String> {
+        self.ask(ctx, &["rev-parse", "HEAD"])?
+            .ok_or_else(|| Failure::new(format!("cannot read HEAD of {}", self.dest)))
     }
 
     // ── the three convergences ───────────────────────────────────────────
 
-    fn clone_fresh(&self, ctx: &Ctx<'_>, act: bool) -> Effect {
+    fn clone_fresh(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
         let at = self.reference.as_deref().unwrap_or("the default branch");
         let line = match self.depth {
             Some(n) => format!("clone {} at {at} (depth {n})", self.repo),
             None => format!("clone {} at {at}", self.repo),
         };
-        if !act {
-            return Effect::Changed(Some(line));
-        }
-        if self.depth.is_some()
-            && let Some(bad) = self.refuse_branch(ctx)
-        {
-            return bad;
-        }
-        if let Some(bad) = self.make_parents(ctx) {
-            return bad;
-        }
-        if self.depth.is_some() {
-            if let Some(bad) = self.shallow_fresh(ctx) {
-                return bad;
+        if act {
+            if self.depth.is_some() {
+                self.refuse_branch(ctx)?;
+                place::parents(ctx, &self.dest)?;
+                self.shallow_fresh(ctx)?;
+            } else {
+                place::parents(ctx, &self.dest)?;
+                // Spec §6.8: a full clone is what a plan that says nothing gets.
+                ctx.perform(
+                    &["git", "clone", "--quiet", &self.repo, &self.dest],
+                    ctx.sudo,
+                )?;
+                self.checkout(ctx)?;
             }
-            return Effect::Changed(Some(line));
         }
-        // Spec §6.8: a full clone is what a plan that says nothing gets.
-        if let Some(bad) = ctx.perform(
-            &["git", "clone", "--quiet", &self.repo, &self.dest],
-            ctx.sudo,
-        ) {
-            return bad;
-        }
-        if self.reference.is_some()
-            && let Some(bad) = self.checkout(ctx)
-        {
-            return bad;
-        }
-        Effect::Changed(Some(line))
+        Ok(Effect::Changed(Some(line)))
     }
 
     /// A shallow checkout of a pinned ref (spec §6.8).
@@ -408,27 +387,11 @@ impl Spec {
     /// a one-refspec fetch is the only form that takes all three, and it
     /// leaves `refs/tags/<ref>` behind when the ref was a tag, so the next
     /// run answers offline the way a full clone does.
-    fn shallow_fresh(&self, ctx: &Ctx<'_>) -> Option<Effect> {
-        if let Some(bad) = ctx.perform(&["git", "init", "--quiet", &self.dest], ctx.sudo) {
-            return Some(bad);
-        }
-        if let Some(bad) = ctx.perform(
-            &[
-                "git", "-C", &self.dest, "remote", "add", "origin", &self.repo,
-            ],
-            ctx.sudo,
-        ) {
-            return Some(bad);
-        }
-        if let Some(bad) = self.fetch(ctx) {
-            return Some(bad);
-        }
-        ctx.perform(
-            &[
-                "git", "-C", &self.dest, "checkout", "--quiet", "--detach", PIN,
-            ],
-            ctx.sudo,
-        )
+    fn shallow_fresh(&self, ctx: &Ctx<'_>) -> Acted<()> {
+        ctx.perform(&["git", "init", "--quiet", &self.dest], ctx.sudo)?;
+        self.run(ctx, &["remote", "add", "origin", &self.repo])?;
+        self.fetch(ctx)?;
+        self.run(ctx, &["checkout", "--quiet", "--detach", PIN])
     }
 
     /// Spec §6.8: `depth` is for a pinned ref, and the remote is the only
@@ -438,120 +401,76 @@ impl Spec {
     /// Only a clear "yes, that is a branch" fails the step. A `ls-remote`
     /// that cannot reach the remote at all is the fetch's failure to report,
     /// in the fetch's own words.
-    fn refuse_branch(&self, ctx: &Ctx<'_>) -> Option<Effect> {
-        let want = self.reference.as_deref()?;
-        let got = ctx
-            .exec(&["git", "ls-remote", "--heads", &self.repo, want], ctx.sudo)
-            .ok()?;
+    fn refuse_branch(&self, ctx: &Ctx<'_>) -> Acted<()> {
+        let Some(want) = self.reference.as_deref() else {
+            return Ok(());
+        };
+        let got = ctx.ask(&["git", "ls-remote", "--heads", &self.repo, want], ctx.sudo)?;
         if got.rc != 0 || got.stdout.iter().all(u8::is_ascii_whitespace) {
-            return None;
+            return Ok(());
         }
-        Some(Effect::fail(format!(
+        Err(Failure::new(format!(
             "{want} is a branch in {}, and `depth` is for a tag or a commit",
             self.repo
         )))
     }
 
     /// A tag or a sha. Immutable, so the comparison is offline and exact.
-    fn converge_pinned(&self, ctx: &Ctx<'_>, act: bool) -> Effect {
-        let Some(want) = self
-            .reference
-            .as_deref()
-            .and_then(|r| self.ask(ctx, &["rev-parse", "--verify", "--quiet", &peel(r)]))
-        else {
-            return Effect::fail(format!(
-                "cannot resolve {} in {}",
-                self.reference.as_deref().unwrap_or("HEAD"),
+    fn converge_pinned(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
+        let name = self.reference.as_deref().unwrap_or("HEAD");
+        let Some(want) = self.commit(ctx, name)? else {
+            return Err(Failure::new(format!(
+                "cannot resolve {name} in {}",
                 self.dest
-            ));
+            )));
         };
-        let Some(have) = self.head(ctx) else {
-            return Effect::fail(format!("cannot read HEAD of {}", self.dest));
-        };
+        let have = self.head(ctx)?;
         if have == want {
-            return Effect::Ok;
+            return Ok(Effect::Ok);
         }
-        if act && let Some(bad) = self.checkout(ctx) {
-            return bad;
+        if act {
+            self.checkout(ctx)?;
         }
-        Effect::Changed(Some(format!("{} → {}", short(&have), short(&want))))
+        Ok(moved(&have, &want))
     }
 
     /// A branch. Whether the remote moved is not a question the local clone
     /// answers, so plan says so and apply goes and asks.
-    fn converge_branch(&self, ctx: &Ctx<'_>, act: bool) -> Effect {
+    fn converge_branch(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
         if !act {
-            return Effect::Unknown;
+            return Ok(Effect::Unknown);
         }
-        let Some(name) = self.branch(ctx) else {
-            return Effect::fail(format!("cannot tell which branch {} is on", self.dest));
+        let Some(name) = self.branch(ctx)? else {
+            return Err(Failure::new(format!(
+                "cannot tell which branch {} is on",
+                self.dest
+            )));
         };
-        if let Some(bad) = self.fetch(ctx) {
-            return bad;
-        }
+        self.fetch(ctx)?;
         let upstream = format!("origin/{name}");
-        let Some(want) = self.ask(ctx, &["rev-parse", "--verify", "--quiet", &peel(&upstream)])
-        else {
-            return Effect::fail(format!("{} has no branch {name}", self.repo));
+        let Some(want) = self.commit(ctx, &upstream)? else {
+            return Err(Failure::new(format!("{} has no branch {name}", self.repo)));
         };
-        let Some(have) = self.head(ctx) else {
-            return Effect::fail(format!("cannot read HEAD of {}", self.dest));
-        };
+        let have = self.head(ctx)?;
         if have == want {
-            return Effect::Ok;
+            return Ok(Effect::Ok);
         }
         // On the branch first, or `merge --ff-only` would move whatever HEAD
         // happens to be. A checkout of a branch that already exists locally
         // keeps its commits; it does not reset it.
-        if self
-            .ask(ctx, &["rev-parse", "--abbrev-ref", "HEAD"])
-            .as_deref()
-            != Some(name.as_str())
+        let on = self.ask(ctx, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+        if on.as_deref() != Some(name.as_str()) {
             // `--`: the branch is a revision, even when a tracked path shares
             // its name (see `checkout`).
-            && let Some(bad) = ctx.perform(
-                &["git", "-C", &self.dest, "checkout", "--quiet", &name, "--"],
-                ctx.sudo,
-            )
-        {
-            return bad;
+            self.run(ctx, &["checkout", "--quiet", &name, "--"])?;
         }
         // `--ff-only`, so a branch that has diverged fails instead of being
         // rewritten. Spec §6.8: fails, never resets.
-        if let Some(bad) = ctx.perform(
-            &[
-                "git",
-                "-C",
-                &self.dest,
-                "merge",
-                "--ff-only",
-                "--quiet",
-                &upstream,
-            ],
-            ctx.sudo,
-        ) {
-            return bad;
-        }
-        Effect::Changed(Some(format!("{} → {}", short(&have), short(&want))))
+        self.run(ctx, &["merge", "--ff-only", "--quiet", &upstream])?;
+        Ok(moved(&have, &want))
     }
 
     // ── the operations ───────────────────────────────────────────────────
-
-    fn make_parents(&self, ctx: &Ctx<'_>) -> Option<Effect> {
-        let parent = Path::new(&self.dest).parent()?;
-        if parent.as_os_str().is_empty() {
-            return None;
-        }
-        let dir = parent.display().to_string();
-        if ctx.sudo {
-            return ctx.perform(&["install", "-d", "-m", "0755", &dir], true);
-        }
-        // `file`'s own rule (spec §6.3, §6.8): 0755 whatever the umask, as
-        // the sudo path's `install -d -m 0755` already was.
-        super::file::create_dirs(parent, 0o755)
-            .err()
-            .map(|e| Effect::fail(format!("cannot create {dir}: {e}")))
-    }
 
     /// `--force` because the remote owns its tags. Without it git refuses to
     /// update a tag that moved upstream ("would clobber existing tag") and
@@ -559,46 +478,41 @@ impl Spec {
     /// `nightly` tag broke every branch checkout of that repository for good.
     /// A tag this checkout sits on is compared by commit (§6.8), so a moved
     /// one is reported like any other difference, never silently followed.
-    fn fetch(&self, ctx: &Ctx<'_>) -> Option<Effect> {
+    fn fetch(&self, ctx: &Ctx<'_>) -> Acted<()> {
         // A shallow checkout fetches the one ref it is pinned to, at the same
         // depth (spec §6.8). The full form below would deepen the repository
         // the step asked to keep small, and `--tags` would fetch every tag in
         // it to answer a question about one commit.
-        if let Some(n) = self.depth {
-            let want = self.reference.as_deref()?;
-            if let Some(bad) = self.refuse_branch(ctx) {
-                return Some(bad);
-            }
+        if let (Some(n), Some(want)) = (self.depth, self.reference.as_deref()) {
+            self.refuse_branch(ctx)?;
             let depth = n.to_string();
             let refspec = format!("+{want}:{PIN}");
-            return ctx.perform(
+            return self.run(
+                ctx,
                 &[
-                    "git", "-C", &self.dest, "fetch", "--quiet", "--force", "--depth", &depth,
-                    "origin", &refspec,
+                    "fetch", "--quiet", "--force", "--depth", &depth, "origin", &refspec,
                 ],
-                ctx.sudo,
             );
         }
-        ctx.perform(
-            &[
-                "git", "-C", &self.dest, "fetch", "--quiet", "--force", "--tags", "origin",
-            ],
-            ctx.sudo,
-        )
+        self.run(ctx, &["fetch", "--quiet", "--force", "--tags", "origin"])
     }
 
-    /// Move HEAD onto the ref. A tag or sha lands detached, which §6.8 says
-    /// is fine and is what a tag checkout leaves behind.
+    /// Move HEAD onto the ref, when the step names one. A tag or sha lands
+    /// detached, which §6.8 says is fine and is what a tag checkout leaves
+    /// behind.
     ///
     /// The trailing `--` says the ref is a revision. Without it a ref with the
     /// same name as a tracked path is ambiguous and git refuses the checkout.
-    fn checkout(&self, ctx: &Ctx<'_>) -> Option<Effect> {
-        let name = self.reference.as_deref()?;
-        ctx.perform(
-            &["git", "-C", &self.dest, "checkout", "--quiet", name, "--"],
-            ctx.sudo,
-        )
+    fn checkout(&self, ctx: &Ctx<'_>) -> Acted<()> {
+        match self.reference.as_deref() {
+            Some(name) => self.run(ctx, &["checkout", "--quiet", name, "--"]),
+            None => Ok(()),
+        }
     }
+}
+
+fn moved(have: &str, want: &str) -> Effect {
+    Effect::Changed(Some(format!("{} → {}", short(have), short(want))))
 }
 
 /// The ref's verdict with the repoint in front (spec §6.8). The repoint is a
@@ -606,9 +520,9 @@ impl Spec {
 fn repointed(effect: Effect, old: &str, new: &str) -> Effect {
     let line = format!("origin {old} → {new}");
     match effect {
-        Effect::Ok | Effect::Unknown | Effect::Changed(None) => Effect::Changed(Some(line)),
         Effect::Changed(Some(d)) => Effect::Changed(Some(format!("{line}\n{d}"))),
-        other => other,
+        Effect::Unprobed => Effect::Unprobed,
+        Effect::Ok | Effect::Unknown | Effect::Changed(None) => Effect::Changed(Some(line)),
     }
 }
 

@@ -43,6 +43,38 @@ pub(crate) struct Failure {
     pub timed_out: bool,
 }
 
+impl Failure {
+    /// A failure with no exit code to report (D30).
+    pub(crate) fn new(msg: impl Into<String>) -> Failure {
+        Failure {
+            msg: msg.into(),
+            rc: None,
+            stderr: String::new(),
+            interrupted: false,
+            timed_out: false,
+        }
+    }
+
+    pub(crate) fn with_stderr(mut self, stderr: impl Into<String>) -> Failure {
+        self.stderr = stderr.into();
+        self
+    }
+
+    pub(crate) fn interrupted() -> Failure {
+        Failure {
+            interrupted: true,
+            ..Failure::new("interrupted")
+        }
+    }
+
+    pub(crate) fn timed_out(msg: impl Into<String>) -> Failure {
+        Failure {
+            timed_out: true,
+            ..Failure::new(msg)
+        }
+    }
+}
+
 impl Status {
     pub(crate) fn label(&self) -> String {
         match self {

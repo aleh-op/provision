@@ -2651,6 +2651,38 @@ fn the_sudo_write_path_leaves_an_existing_parent_mode_alone() {
     assert_eq!(after, 0o700, "the existing parent was re-moded");
 }
 
+// `chown` clears setuid on Linux, so a mode set before it never held and the
+// step changed forever (#151).
+#[test]
+fn a_setuid_mode_survives_an_owner_change() {
+    if !root_is_reachable() {
+        eprintln!("skipped: needs a warm `sudo -n`");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let tool = dir.path().join("tool");
+    let plan = dir.path().join("plan.yml");
+    std::fs::write(&tool, "same").unwrap();
+    std::fs::write(
+        &plan,
+        format!(
+            "- file: {{path: {}, content: same, mode: \"4755\", owner: root}}\n  sudo: true\n",
+            tool.display()
+        ),
+    )
+    .unwrap();
+    let plan = plan.to_str().unwrap();
+
+    let (code, first) = apply(dir.path(), plan, &[]);
+    let after = mode_of(&tool);
+    let (code2, second) = apply(dir.path(), plan, &[]);
+    let _ = sudo(&["rm", "-f", tool.to_str().unwrap()]);
+
+    assert_eq!((code, code2), (0, 0), "{first}{second}");
+    assert_eq!(after, 0o4755, "{first}");
+    assert!(second.contains("1 ok"), "{second}");
+}
+
 fn sudo(args: &[&str]) -> bool {
     let mut all = vec!["-n"];
     all.extend_from_slice(args);

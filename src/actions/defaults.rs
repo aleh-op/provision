@@ -8,9 +8,10 @@
 //! The compare is a pure function over the text `defaults read` prints, which
 //! is what lets it be tested on a machine that has no `defaults` at all.
 
-use super::{Ctx, Effect};
+use super::{Acted, Ctx, Effect};
 use crate::config::model::Step;
 use crate::error::Result;
+use crate::report::Failure;
 use crate::template::Engine;
 use crate::yaml::N;
 use minijinja::Value;
@@ -282,80 +283,75 @@ fn keypath(key: &str) -> String {
 // ── the verdict ───────────────────────────────────────────────────────────
 
 impl Spec {
-    pub(crate) fn plan(&self, ctx: &Ctx<'_>) -> Effect {
+    pub(crate) fn plan(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
         self.reach(ctx, false)
     }
 
-    pub(crate) fn apply(&self, ctx: &Ctx<'_>) -> Effect {
+    pub(crate) fn apply(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
         self.reach(ctx, true)
     }
 
-    fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Effect {
+    fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
         // Spec §6.10: the action does not skip itself. A plan that runs
         // `defaults` on Linux is a plan with a mistake in it, and saying so
         // at apply is more useful than a green line that did nothing.
         if !self.macos {
             if !act {
-                return Effect::Unknown;
+                return Ok(Effect::Unknown);
             }
-            return Effect::fail("`defaults` runs on macOS only");
+            return Err(Failure::new("`defaults` runs on macOS only"));
         }
 
         if let Some(entry) = self.entry.as_deref() {
             return self.reach_entry(ctx, act, entry);
         }
 
-        let have = self.read(ctx);
+        let have = self.read(ctx)?;
         if matches(self.kind, have.as_deref(), &self.value) {
-            return Effect::Ok;
+            return Ok(Effect::Ok);
         }
-        if act && let Some(bad) = ctx.perform(&self.write_argv(), false) {
-            return bad;
+        if act {
+            ctx.perform(&self.write_argv(), false)?;
         }
-        Effect::Changed(Some(format!(
+        Ok(Effect::Changed(Some(format!(
             "{} {} {} → {}",
             self.domain,
             self.key,
             have.as_deref().map_or("(unset)", str::trim),
             self.value
-        )))
+        ))))
     }
 
-    fn reach_entry(&self, ctx: &Ctx<'_>, act: bool, entry: &str) -> Effect {
-        let have = match self.read_dict(ctx) {
-            Ok(None) => None,
-            Ok(Some(json)) => match entry_in(&json, entry) {
-                Ok(v) => v,
-                Err(what) => {
-                    return Effect::fail(format!("{} {} {what}", self.domain, self.key));
-                }
-            },
-            Err(bad) => return bad,
+    fn reach_entry(&self, ctx: &Ctx<'_>, act: bool, entry: &str) -> Acted<Effect> {
+        let have = match self.read_dict(ctx)? {
+            None => None,
+            Some(json) => entry_in(&json, entry)
+                .map_err(|what| Failure::new(format!("{} {} {what}", self.domain, self.key)))?,
         };
         if entry_matches(self.kind, have.as_ref(), &self.value) {
-            return Effect::Ok;
+            return Ok(Effect::Ok);
         }
-        if act && let Some(bad) = ctx.perform(&self.write_entry_argv(entry), false) {
-            return bad;
+        if act {
+            ctx.perform(&self.write_entry_argv(entry), false)?;
         }
         let old = match &have {
             None => "(unset)".to_string(),
             Some(serde_json::Value::String(s)) => s.clone(),
             Some(v) => v.to_string(),
         };
-        Effect::Changed(Some(format!(
+        Ok(Effect::Changed(Some(format!(
             "{} {}[{entry}] {old} → {}",
             self.domain, self.key, self.value
-        )))
+        ))))
     }
 
     /// The dict `key` holds, as JSON; `Ok(None)` when the key is not there.
     /// Export, extract, convert — the domain as a whole is not converted,
     /// because `plutil` refuses it when any value in it is `data` or a date.
-    fn read_dict(&self, ctx: &Ctx<'_>) -> std::result::Result<Option<String>, Effect> {
+    fn read_dict(&self, ctx: &Ctx<'_>) -> Acted<Option<String>> {
         let tmp = |what: &str| {
             tempfile::NamedTempFile::new()
-                .map_err(|e| Effect::fail(format!("cannot make a temp file for the {what}: {e}")))
+                .map_err(|e| Failure::new(format!("cannot make a temp file for the {what}: {e}")))
         };
         let (domain_file, key_file) = (tmp("domain")?, tmp("key")?);
         let domain_path = domain_file.path().display().to_string();
@@ -366,21 +362,21 @@ impl Spec {
             export.push("-currentHost");
         }
         export.extend(["export", &self.domain, &domain_path]);
-        match ctx.exec(&export, false) {
-            Ok(g) if g.rc == 0 => {}
-            _ => return Err(Effect::fail(format!("cannot export {}", self.domain))),
+        if ctx.ask(&export, false)?.rc != 0 {
+            return Err(Failure::new(format!("cannot export {}", self.domain)));
         }
 
         let path = keypath(&self.key);
         // Non-zero for a keypath with no value: the key is not there, and
         // `-dict-add` creates it. Asked first because a bare scalar does not
         // convert to JSON, and that failure would blame the wrong thing.
-        let held = match ctx.exec(&["plutil", "-type", &path, &domain_path], false) {
-            Ok(g) if g.rc == 0 => String::from_utf8_lossy(&g.stdout).trim().to_string(),
-            _ => return Ok(None),
-        };
+        let got = ctx.ask(&["plutil", "-type", &path, &domain_path], false)?;
+        if got.rc != 0 {
+            return Ok(None);
+        }
+        let held = String::from_utf8_lossy(&got.stdout).trim().to_string();
         if held != "dictionary" {
-            return Err(Effect::fail(format!(
+            return Err(Failure::new(format!(
                 "{} {} holds a {held}, not a dict",
                 self.domain, self.key
             )));
@@ -395,24 +391,22 @@ impl Spec {
             &key_path,
             &domain_path,
         ];
-        match ctx.exec(&extract, false) {
-            Ok(g) if g.rc == 0 => {}
-            _ => {
-                return Err(Effect::fail(format!(
-                    "cannot extract {} {}",
-                    self.domain, self.key
-                )));
-            }
+        if ctx.ask(&extract, false)?.rc != 0 {
+            return Err(Failure::new(format!(
+                "cannot extract {} {}",
+                self.domain, self.key
+            )));
         }
 
         let convert = ["plutil", "-convert", "json", "-o", "-", &key_path];
-        match ctx.exec(&convert, false) {
-            Ok(g) if g.rc == 0 => Ok(Some(String::from_utf8_lossy(&g.stdout).into_owned())),
-            _ => Err(Effect::fail(format!(
+        let got = ctx.ask(&convert, false)?;
+        if got.rc != 0 {
+            return Err(Failure::new(format!(
                 "{} {} cannot be read as JSON: an entry in it is `data` or a date",
                 self.domain, self.key
-            ))),
+            )));
         }
+        Ok(Some(String::from_utf8_lossy(&got.stdout).into_owned()))
     }
 
     fn write_entry_argv<'a>(&'a self, entry: &'a str) -> Vec<&'a str> {
@@ -434,14 +428,16 @@ impl Spec {
 
     /// `None` when the key does not exist, which is what `defaults read`
     /// says by exiting non-zero.
-    fn read(&self, ctx: &Ctx<'_>) -> Option<String> {
+    fn read(&self, ctx: &Ctx<'_>) -> Acted<Option<String>> {
         let mut argv = vec!["defaults"];
         if self.current_host {
             argv.push("-currentHost");
         }
         argv.extend(["read", &self.domain, &self.key]);
-        let got = ctx.exec(&argv, false).ok()?;
-        (got.rc == 0).then(|| String::from_utf8_lossy(&got.stdout).into_owned())
+        Ok(ctx
+            .probe(&argv)?
+            .filter(|g| g.rc == 0)
+            .map(|g| String::from_utf8_lossy(&g.stdout).into_owned()))
     }
 
     fn write_argv(&self) -> Vec<&str> {
