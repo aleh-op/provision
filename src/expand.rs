@@ -20,9 +20,12 @@ use crate::template::{Engine, expanduser_in};
 use crate::yaml::Doc;
 use crate::yaml::N;
 use minijinja::Value;
+use minijinja::value::{Enumerator, Object, ObjectRepr};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Spec §4: a step with no `timeout` gets ten minutes.
@@ -564,7 +567,7 @@ impl Expander {
                 // parses the action body and runs nothing, and skipping that
                 // would put back the hole d502ed3 closed. `apply` never
                 // reaches here — by then the register holds a real result,
-                // which is what `reads_a_register` checks first.
+                // which is what `registers_read` checks first.
                 //
                 // Structural steps are exempt. An `import` has no verdict of
                 // its own, and reporting a whole subtree as unprobed would
@@ -607,12 +610,31 @@ impl Expander {
             Err(d) => return Cond::Error(d),
         };
         let expr = expr.as_str();
-        // A `when` reading a registered result cannot be evaluated before the
-        // step that registers it has run. Plan says so instead of guessing.
-        if self.reads_a_register(expr, scope) {
-            return Cond::Unprobed;
-        }
         let at = |m: String| when.err(m);
+        // A `when` reading a registered result cannot be evaluated before the
+        // step that registers it has run — unless the rest of it settles the
+        // answer first (#123). It is evaluated against a context that records
+        // every lookup of a register in reach; one that never looked the name
+        // up could not have gone another way, whatever the name holds.
+        let unknown = self.registers_read(expr, scope);
+        if !unknown.is_empty() {
+            let watched = Arc::new(Watched {
+                vars: scope.ctx_map(),
+                unknown,
+                looked_up: AtomicBool::new(false),
+            });
+            let verdict =
+                self.engine
+                    .eval_bool(expr, &Value::from_dyn_object(Arc::clone(&watched)), &at);
+            if watched.looked_up.load(Ordering::SeqCst) {
+                return Cond::Unprobed;
+            }
+            return match verdict {
+                Ok(true) => Cond::True,
+                Ok(false) => Cond::False,
+                Err(d) => Cond::Error(d),
+            };
+        }
         match self.engine.eval_bool(expr, &scope.ctx(), &at) {
             Ok(true) => Cond::True,
             Ok(false) => Cond::False,
@@ -647,12 +669,14 @@ impl Expander {
         })
     }
 
-    fn reads_a_register(&self, expr: &str, scope: &Scope) -> bool {
+    /// The registers in reach that `expr` names, register-derived names
+    /// included; empty when it names none, and always empty under `apply`.
+    fn registers_read(&self, expr: &str, scope: &Scope) -> BTreeSet<String> {
         // At apply time the registering step has actually run, so the value is
         // the real one and the condition is answerable. This guard is the
         // whole difference between D14's placeholder and a real result.
         if self.mode.executes() || self.registers.is_empty() {
-            return false;
+            return BTreeSet::new();
         }
         // Top-level names only: `gitcfg.changed` reads the register `gitcfg`.
         //
@@ -663,10 +687,15 @@ impl Expander {
         // so `validate` and `plan` skipped it as unprobed and only `apply`
         // found the name undefined. Every registering step binds its name —
         // a placeholder when nothing ran — so a register in reach is defined.
-        self.any_register(self.engine.undeclared(expr), scope)
+        self.engine
+            .undeclared(expr)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|n| self.registers.contains(n) && scope.defines(n))
+            .collect()
     }
 
-    /// `reads_a_register` for a template string: a field, a `name`, a `vars`
+    /// `registers_read`, as a yes or no, for a template string: a field, a `name`, a `vars`
     /// value (D14, amended for #16).
     fn template_reads_a_register(&self, src: &str, scope: &Scope) -> bool {
         if self.mode.executes() || self.registers.is_empty() {
@@ -2004,6 +2033,37 @@ enum Cond {
     Error(Diag),
 }
 
+/// A `when`'s context under `plan` that records a lookup of any name in
+/// `unknown` — the registers whose steps have not run (#123, D14). A name's
+/// value reaches an expression only through `get_value`, so an evaluation
+/// that left `looked_up` down never saw the register, and its verdict is the
+/// one `apply` would reach. Listing the names is not a lookup: `enumerate`
+/// gives keys, and a value for any of them still comes through `get_value`.
+#[derive(Debug)]
+struct Watched {
+    vars: Map,
+    unknown: BTreeSet<String>,
+    looked_up: AtomicBool,
+}
+
+impl Object for Watched {
+    fn repr(self: &Arc<Self>) -> ObjectRepr {
+        ObjectRepr::Map
+    }
+
+    fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+        let name = key.as_str()?;
+        if self.unknown.contains(name) {
+            self.looked_up.store(true, Ordering::SeqCst);
+        }
+        self.vars.get(name).cloned()
+    }
+
+    fn enumerate(self: &Arc<Self>) -> Enumerator {
+        Enumerator::Values(self.vars.keys().map(|k| Value::from(k.as_str())).collect())
+    }
+}
+
 /// The first `$NAME` or `${NAME}` in a rendered path, if there is one.
 /// Deliberately not a general "contains a `$`" test: a lone `$`, and a `$`
 /// followed by anything that is not an identifier, is just a character in a
@@ -2305,5 +2365,135 @@ mod tests {
         // stopping at it -- otherwise a path holding both reports clean.
         assert_eq!(shell_var("$ /then $REAL").as_deref(), Some("REAL"));
         assert_eq!(shell_var("${unclosed $REAL").as_deref(), Some("REAL"));
+    }
+}
+
+#[cfg(test)]
+mod when_tests {
+    //! The watched context's one way to be wrong (#123, D14): an evaluation
+    //! that never looked a register up, yet would have answered differently
+    //! with a real one. These pin it from both sides.
+
+    use super::*;
+
+    /// `None` for an error: which error is beside the point here.
+    type Verdict = Option<bool>;
+
+    fn vars(r: Value, s: Value) -> Map {
+        let mut m = Map::new();
+        m.insert("on".into(), Value::from(true));
+        m.insert("off".into(), Value::from(false));
+        m.insert("r".into(), r);
+        m.insert("s".into(), s);
+        m
+    }
+
+    fn eval(expr: &str, ctx: &Value) -> Verdict {
+        Engine::new()
+            .eval_bool(expr, ctx, &|m| Diag::file_level("t", m))
+            .ok()
+    }
+
+    /// `expr` under plan, with `r` and `s` unknown and bound to D14's
+    /// placeholder: was either looked up, and the verdict.
+    fn planned(expr: &str) -> (bool, Verdict) {
+        let placeholder = result_value(None, &Status::WouldRunUnprobed);
+        let watched = Arc::new(Watched {
+            vars: vars(placeholder.clone(), placeholder),
+            unknown: ["r".to_string(), "s".to_string()].into(),
+            looked_up: AtomicBool::new(false),
+        });
+        let v = eval(expr, &Value::from_dyn_object(Arc::clone(&watched)));
+        (watched.looked_up.load(Ordering::SeqCst), v)
+    }
+
+    /// What `apply` might bind: a result that ran, and — for a
+    /// register-derived name (D14, #16) — any rendered value at all.
+    fn real() -> Vec<Value> {
+        let ran = Output {
+            rc: 1,
+            stdout: "x".into(),
+            stderr: "e".into(),
+            how: How::Exited,
+        };
+        vec![
+            result_value(Some(&ran), &Status::Changed),
+            Value::from(()),
+            Value::from(true),
+            Value::from(false),
+            Value::from(0),
+            Value::from(7),
+            Value::from(1.5),
+            Value::from(""),
+            Value::from("X"),
+            Value::from(Vec::<Value>::new()),
+        ]
+    }
+
+    const USES: &[&str] = &[
+        "r.changed",
+        "r['rc']",
+        "r",
+        "not r",
+        "r == 'x'",
+        "r == s",
+        "r is sameas s",
+        "[r] == [1]",
+        "[r] | length > 0",
+        "{'a': r} | length > 0",
+        "'x' in r",
+        "r is defined",
+        "r is undefined",
+        "r is none",
+        "r is true",
+        "r is false",
+        "r is mapping",
+        "r is string",
+        "r is number",
+        "r is integer",
+        "r is lower",
+        "r is callable",
+        "r | length",
+        "r | string",
+        "r | default(1)",
+        "r | bool",
+        "r | abs",
+        "r | quote",
+    ];
+
+    #[test]
+    fn a_verdict_reached_without_looking_the_register_up_is_apply_s() {
+        for u in USES {
+            for e in [format!("on and ({u})"), format!("off or ({u})")] {
+                let (looked_up, got) = planned(&e);
+                if looked_up {
+                    continue;
+                }
+                for r in real() {
+                    let want = eval(&e, &Value::from(vars(r.clone(), r)));
+                    assert_eq!(got, want, "`{e}` answered without the register, wrongly");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn any_use_of_the_register_is_a_lookup() {
+        // Even the uses that never reach its content: whether a name is
+        // defined, or none, depends on what it holds once it is a
+        // register-derived name, so the name itself is the unit.
+        for u in USES {
+            let e = format!("on and ({u})");
+            assert!(planned(&e).0, "`{e}` read the register unrecorded");
+        }
+    }
+
+    #[test]
+    fn the_rest_of_the_condition_decides_when_it_comes_first() {
+        assert_eq!(planned("off and r.changed"), (false, Some(false)));
+        assert_eq!(planned("on or r.changed"), (false, Some(true)));
+        assert!(planned("r.changed and off").0);
+        assert!(planned("on and r.changed").0);
+        assert!(planned("off or r.changed").0);
     }
 }

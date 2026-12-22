@@ -434,6 +434,22 @@ and #27 chose for the other undecidable-before-the-run questions — a step
 whose privilege depends on an earlier step's output is two plans, and says
 so. Implemented at `src/expand.rs:1179-1195`; written down by issue #51.
 
+**Amended 2026-12-22 (#123).** "Reads `r`" meant "names `r` anywhere", so
+`when: props.active and r.changed` with `props.active` false came out
+`would run (unprobed)` — on a stop plan, a restart that looked like it would
+happen. Now plan evaluates such a `when` against a context that records
+every lookup of a register in reach, register-derived names included. If the
+evaluation finished without looking one up, its value could not have changed
+the answer, and the answer stands; otherwise the step is unprobed as before.
+This is minijinja's own left-to-right short-circuit, not a three-valued
+evaluator, so `r.changed and false` stays unprobed. Two alternatives were
+rejected. minijinja's AST would catch that case too, but only behind an
+unstable feature flag. A stand-in value that records reads of its content
+misses the tests that never reach it (`is none`, `is true`): those answer
+from the value's type, and a register-derived name can hold any type.
+Watching the lookup instead makes the name the unit, so the type does not
+matter.
+
 ## D15 — `unknown` counts as a change for `plan`'s exit code
 
 **Decision.** `plan` exits 2 for any step that is not `ok` or `skipped` —
