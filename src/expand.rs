@@ -1846,8 +1846,8 @@ impl Expander {
                 .strip_suffix('`')?;
             if self.use_registers.contains(name) {
                 return Some(format!(
-                    "`{name}` is registered inside a `use`, and a component's own vars and \
-                     registers do not leak back to its caller — register it in this file, or \
+                    "`{name}` is bound inside a `use`, and a component's own vars and \
+                     registers do not leak back to its caller — bind it in this file, or \
                      pass the value down as a prop"
                 ));
             }
