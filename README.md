@@ -1,6 +1,6 @@
 # provision
 
-[![gate](https://github.com/alehatsman/provision/actions/workflows/gate.yml/badge.svg)](https://github.com/alehatsman/provision/actions/workflows/gate.yml)
+[![gate](https://github.com/aleh-op/provision/actions/workflows/gate.yml/badge.svg)](https://github.com/aleh-op/provision/actions/workflows/gate.yml)
 
 ![A machine.yml listing packages, dotfiles, tools, repo and ci, feeding a monitor that ticks each one off in turn and ends on "Machine ready", beside the words "provision - one machine, one plan, one binary"](docs/hero.png)
 
@@ -85,7 +85,7 @@ stability promise and no support (D23).
 
 ## Why this exists
 
-This replaced [mooncake](https://github.com/alehatsman/mooncake), now
+This replaced [mooncake](https://github.com/aleh-op/mooncake), now
 archived, for one job: provisioning a handful of personal machines (Arch laptop, two Windows
 boxes with WSL, two Macs). A review of the real configs driving those
 machines on 2026-09-07 found:
@@ -262,7 +262,7 @@ which writes the two as git hooks so neither is an intention run by hand. It
 refuses a `pre-commit` or `pre-push` this task did not write, rather than
 replacing one.
 
-The gate itself is [rust-quality](https://github.com/alehatsman/rust-quality),
+The gate itself is [rust-quality](https://github.com/aleh-op/rust-quality),
 pinned in `tasks/tools.yml` and checked out under `~/.cache/provision/tools/`.
 Its presets are components, so each task here is one `use:` line:
 
@@ -296,7 +296,7 @@ rust-quality checkout and `use` a preset from it — it would validate green
 only on a machine that already had the checkout, which is every machine
 except a fresh runner. A combined file was written, passed locally, and
 failed on CI's first cold run; the split is what the Development section
-above already told a reader to do, and [#27](https://github.com/alehatsman/provision/issues/27)
+above already told a reader to do, and [#27](https://github.com/aleh-op/provision/issues/27)
 is why it is not a one-liner. CI runs the same `tasks/ci.yml` a push runs, so
 neither restates the other. The workflow redirects the
 stream to a file and reads it back with `.github/check-stream.py`, which

@@ -96,7 +96,7 @@
   # The asset named here is the linux-musl one, so the step names the os it is
   # for rather than putting a Linux binary on a Mac.
   download:
-    url: https://github.com/alehatsman/provision/releases/download/v0.10.0/provision-x86_64-unknown-linux-musl
+    url: https://github.com/aleh-op/provision/releases/download/v0.10.0/provision-x86_64-unknown-linux-musl
     dest: ~/.cache/provision/dist/provision-0.10.0-x86_64-unknown-linux-musl
     sha256: 4e0ccf5b141ceb06ae577ef26d4767dd35ed86e6a1d06ca7f0f1d525e5b66ff7
     mode: "0755"
