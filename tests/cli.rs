@@ -2076,6 +2076,99 @@ fn a_register_that_did_not_leak_out_of_a_use_says_so() {
     assert!(text.contains("do not leak back"), "{text}");
 }
 
+// #128: a step reading its own register in `changed_when` passed `validate`
+// and `plan`, then `apply` ran the command and failed on an undefined name —
+// with the `use` hint above, which blamed a boundary that was not there.
+fn run_text(args: &[&str]) -> (i32, String) {
+    let out = run(args);
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr),
+    )
+}
+
+#[test]
+fn a_step_reading_its_own_register_is_refused_before_anything_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("ran");
+    let path = dir.path().join("plan.yml");
+    std::fs::write(
+        &path,
+        format!(
+            "- name: self read\n  shell: \"touch {}\"\n  register: selfreg\n  changed_when: selfreg.rc == 0\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let p = path.display().to_string();
+    for args in [
+        vec!["validate", &p],
+        vec!["plan", "--plan-no-probe", &p],
+        vec!["apply", &p],
+    ] {
+        let (code, text) = run_text(&args);
+        assert_eq!(code, EXIT_VALIDATION, "{args:?}: {text}");
+        assert!(
+            text.contains("plan.yml:4:17: a step cannot read its own register `selfreg`"),
+            "{args:?}: {text}"
+        );
+        assert!(text.contains("is `result`"), "{args:?}: {text}");
+        assert!(!text.contains("do not leak back"), "{args:?}: {text}");
+    }
+    assert!(!marker.exists(), "apply ran the command before refusing");
+}
+
+#[test]
+fn a_step_reading_its_own_register_is_refused_even_when_gated_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plan.yml");
+    std::fs::write(
+        &path,
+        "- name: gated\n  shell: \"true\"\n  register: r\n  when: false\n  failed_when: r.rc != 0\n",
+    )
+    .unwrap();
+    let (code, text) = run_text(&["validate", &path.display().to_string()]);
+    assert_eq!(code, EXIT_VALIDATION, "{text}");
+    assert!(text.contains("plan.yml:5:16"), "{text}");
+    assert!(text.contains("its own register `r`"), "{text}");
+}
+
+#[test]
+fn a_step_reading_its_own_register_inside_a_use_gets_the_self_note() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("comp.yml"),
+        "description: comp\nsteps:\n  - name: inner\n    shell: \"true\"\n    register: inner\n    changed_when: inner.rc == 0\n",
+    )
+    .unwrap();
+    let path = dir.path().join("caller.yml");
+    std::fs::write(
+        &path,
+        "description: caller\nsteps:\n  - name: use it\n    use: ./comp.yml\n",
+    )
+    .unwrap();
+    let (code, text) = run_text(&["plan", "--plan-no-probe", &path.display().to_string()]);
+    assert_eq!(code, EXIT_VALIDATION, "{text}");
+    assert!(text.contains("comp.yml:6:19"), "{text}");
+    assert!(text.contains("its own register `inner`"), "{text}");
+    assert!(!text.contains("do not leak back"), "{text}");
+}
+
+/// §4: an earlier binding of the same name is what the read gets, and that
+/// is legal — only a name nothing has bound yet is refused.
+#[test]
+fn reading_an_earlier_binding_of_the_same_register_name_is_legal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plan.yml");
+    std::fs::write(
+        &path,
+        "- name: first\n  shell: \"true\"\n  register: r\n  changed_when: false\n- name: second\n  shell: \"true\"\n  register: r\n  changed_when: r.rc == 0\n",
+    )
+    .unwrap();
+    let (code, text) = run_text(&["validate", &path.display().to_string()]);
+    assert_eq!(code, 0, "{text}");
+}
+
 // ── `json`'s validation surface (spec §6.11) ──────────────────────────────
 
 /// §6.11 takes `file`'s rule, because it is the same choice: neither is an
