@@ -112,6 +112,23 @@ impl Engine {
         self.env.compile_expression(expr)?.eval(ctx)
     }
 
+    /// Evaluate `expr` only to ask whether it reads an undefined name, and
+    /// describe that name if so. Every other failure is `None`: the caller
+    /// evaluates against stand-in values, and an error that depends on the
+    /// real ones is not its to report (#132).
+    ///
+    /// Strict mode already lets `x is defined` and `x | default(..)` through,
+    /// so this agrees with what `apply` will do with the same names.
+    pub(crate) fn undefined_in(&self, expr: &str, ctx: &Value) -> Option<String> {
+        let undefined = minijinja::ErrorKind::UndefinedError;
+        let e = match self.eval(expr, ctx) {
+            Ok(v) if v.is_undefined() => minijinja::Error::from(undefined),
+            Err(e) if e.kind() == undefined => e,
+            Ok(_) | Err(_) => return None,
+        };
+        Some(self.describe_expr(expr, ctx, &e))
+    }
+
     /// Evaluate a condition. Spec §3.5: a non-boolean result is an error, not
     /// truthy — `when: some_string` is a bug, not a green light.
     pub(crate) fn eval_bool(

@@ -100,6 +100,10 @@ pub(crate) struct Expander {
     /// time they hold a placeholder, so a template that reads one cannot be
     /// trusted. The step is reported unprobed rather than judged (D14).
     registers: BTreeSet<String>,
+    /// The subset of `registers` bound inside a `use`d component, which by
+    /// §3.1 never reaches the caller. The rest were bound in a scope the
+    /// reader shares, so a reader that found one undefined ran before it.
+    use_registers: BTreeSet<String>,
     /// Set once a `shell` or `cmd` step has been walked. They are the only
     /// steps whose effects provision cannot describe, so after one of them a
     /// `file` step's missing `src` may be a path the plan itself builds (D18).
@@ -176,6 +180,7 @@ impl Expander {
             needs_sudo: false,
             manifest: Manifest::default(),
             registers: BTreeSet::new(),
+            use_registers: BTreeSet::new(),
             walked_a_command: false,
             gate_from_root: false,
             declared: Vec::new(),
@@ -874,6 +879,12 @@ impl Expander {
                 let dir = component.path.parent().unwrap_or(Path::new("."));
                 let mut child = scope.child_with_props(props, dir);
                 self.walk(&component.steps, &mut child, depth + 1, tags);
+                let bound_here = child
+                    .own_names()
+                    .filter(|n| self.registers.contains(*n))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                self.use_registers.extend(bound_here);
             }
             Err(ds) => {
                 for d in ds {
@@ -1140,8 +1151,8 @@ impl Expander {
             }
         }
 
-        // Compile the expression modifiers. `result` is only in scope at apply
-        // time, so syntax is all that can be checked here.
+        // Compile the expression modifiers. Syntax first; the names
+        // `changed_when` and `failed_when` read are checked below.
         for e in model::expression_fields(step) {
             // `as_scalar_string`, not `as_str`: YAML types `changed_when:
             // false` as a boolean, and `false` is a perfectly good expression
@@ -1161,6 +1172,10 @@ impl Expander {
                     renderable = false;
                 }
             }
+        }
+
+        if !self.check_judge_names(step, scope) {
+            renderable = false;
         }
 
         if let Some(allowed) = model::action_body_keys(step.key)
@@ -1813,15 +1828,67 @@ impl Expander {
                 .msg
                 .strip_prefix("undefined variable `")?
                 .strip_suffix('`')?;
-            if !self.registers.contains(name) {
-                return None;
+            if self.use_registers.contains(name) {
+                return Some(format!(
+                    "`{name}` is registered inside a `use`, and a component's own vars and \
+                     registers do not leak back to its caller — register it in this file, or \
+                     pass the value down as a prop"
+                ));
             }
-            Some(format!(
-                "`{name}` is registered inside a `use`, and a component's own vars and \
-                 registers do not leak back to its caller — register it in this file, or \
-                 pass the value down as a prop"
-            ))
+            // Bound in a scope this reader shares, yet undefined here: the
+            // registering step comes later. Blaming the `use` boundary for
+            // it sent a reader to look for a component that was not there
+            // (#128).
+            self.registers.contains(name).then(|| {
+                format!(
+                    "`{name}` is registered by a later step, and a register binds only once \
+                     its step has run (§4) — move this read after it"
+                )
+            })
         });
+    }
+
+    /// #132: syntax alone let an undefined name in `changed_when` or
+    /// `failed_when` through, and `apply` met it only after the command ran.
+    /// Evaluate both the way the judge will — this scope plus `result` — with
+    /// zero values standing in for the output, and report only an undefined
+    /// name. `when` is not here: `condition` already evaluated it.
+    ///
+    /// Not under the executing walk: by then the pre-walk has asked. And not
+    /// for an expression that reads a register, whose value is a placeholder
+    /// until its step runs (D14).
+    ///
+    /// Returns whether both passed.
+    fn check_judge_names(&mut self, step: &Step<'static>, scope: &Scope) -> bool {
+        if self.mode.executes() {
+            return true;
+        }
+        let mut ok = true;
+        for e in [step.mods.changed_when, step.mods.failed_when]
+            .into_iter()
+            .flatten()
+        {
+            let Ok(src) = e.as_scalar_string() else {
+                continue; // the syntax check reported it
+            };
+            if !self.registers_read(&src, scope).is_empty() {
+                continue;
+            }
+            let mut judged = scope.ctx_map();
+            judged.insert("result".to_string(), result_value(None, &Status::Ok));
+            let Some(m) = self.engine.undefined_in(&src, &Value::from(judged)) else {
+                continue;
+            };
+            let mut d = e.err(m);
+            if d.msg.starts_with("undefined variable `result.") {
+                d = d.with_note(
+                    "`result` holds rc, stdout, stderr, changed, skipped and timed_out (§4)",
+                );
+            }
+            self.diags.push(d);
+            ok = false;
+        }
+        ok
     }
 
     /// Spec §8: `src` is one of the paths existence is checked for before

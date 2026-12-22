@@ -2169,6 +2169,101 @@ fn reading_an_earlier_binding_of_the_same_register_name_is_legal() {
     assert_eq!(code, 0, "{text}");
 }
 
+// #132: `changed_when` and `failed_when` were only syntax-checked, so an
+// undefined name passed `validate` and `plan` and `apply` met it after the
+// command ran.
+fn validate_one(dir: &Path, body: &str) -> (i32, String) {
+    let path = dir.join("plan.yml");
+    std::fs::write(&path, body).expect("temp dir is writable");
+    run_text(&["validate", &path.display().to_string()])
+}
+
+#[test]
+fn an_undefined_name_in_a_judge_expression_is_refused_before_anything_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("ran");
+    let path = dir.path().join("plan.yml");
+    std::fs::write(
+        &path,
+        format!(
+            "- name: typo\n  shell: \"touch {}\"\n  changed_when: nope.rc == 0\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let p = path.display().to_string();
+    for args in [
+        vec!["validate", &p],
+        vec!["plan", "--plan-no-probe", &p],
+        vec!["apply", &p],
+    ] {
+        let (code, text) = run_text(&args);
+        assert_eq!(code, EXIT_VALIDATION, "{args:?}: {text}");
+        assert!(
+            text.contains("plan.yml:3:17: undefined variable `nope`"),
+            "{args:?}: {text}"
+        );
+    }
+    assert!(!marker.exists(), "apply ran the command before refusing");
+}
+
+#[test]
+fn a_field_result_does_not_have_is_refused_and_the_fields_are_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, text) = validate_one(
+        dir.path(),
+        "- name: t\n  shell: \"true\"\n  failed_when: result.exit_code != 0\n",
+    );
+    assert_eq!(code, EXIT_VALIDATION, "{text}");
+    assert!(
+        text.contains("plan.yml:3:16: undefined variable `result.exit_code`"),
+        "{text}"
+    );
+    assert!(text.contains("rc, stdout, stderr"), "{text}");
+}
+
+/// Only an undefined name is the check's to report: what strict mode lets
+/// through at `apply` passes here, and so does an error that depends on the
+/// real output, or a read of a register whose value is a placeholder (D14).
+#[test]
+fn a_judge_expression_apply_would_accept_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    for expr in [
+        "nope is defined",
+        "nope | default(false)",
+        "range(3) | length == 3",
+        "result.stdout | int > 0",
+        "result.rc == 0 and not result.timed_out",
+    ] {
+        let (code, text) = validate_one(
+            dir.path(),
+            &format!("- name: t\n  shell: \"true\"\n  changed_when: \"{expr}\"\n"),
+        );
+        assert_eq!(code, 0, "{expr}: {text}");
+    }
+    let (code, text) = validate_one(
+        dir.path(),
+        "- name: a\n  shell: \"true\"\n  register: a\n  changed_when: false\n- name: b\n  shell: \"true\"\n  changed_when: a.stdout | int > 1\n",
+    );
+    assert_eq!(code, 0, "{text}");
+}
+
+/// The `use` hint is for a name bound inside a component. A name a later
+/// step in the same file binds got it too, and sent the reader looking for a
+/// component that was not there (#128).
+#[test]
+fn a_register_a_later_step_binds_is_noted_as_later_not_as_a_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, text) = validate_one(
+        dir.path(),
+        "- name: early\n  shell: \"true\"\n  changed_when: later.rc == 0\n- name: later\n  shell: \"true\"\n  register: later\n  changed_when: false\n",
+    );
+    assert_eq!(code, EXIT_VALIDATION, "{text}");
+    assert!(text.contains("undefined variable `later`"), "{text}");
+    assert!(text.contains("registered by a later step"), "{text}");
+    assert!(!text.contains("do not leak back"), "{text}");
+}
+
 // ── `json`'s validation surface (spec §6.11) ──────────────────────────────
 
 /// §6.11 takes `file`'s rule, because it is the same choice: neither is an

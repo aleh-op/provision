@@ -432,6 +432,23 @@ and so `plan` refuses it too — `apply` would otherwise find the name undefined
 *after* the command ran. If an earlier step bound the same name, the read is
 that earlier value, and is legal.
 
+**An undefined name in `changed_when` or `failed_when` is a validation
+error.** `validate` and `plan` evaluate each against the step's context
+with `result` bound to zero values (`rc: 0`, empty output), and report
+an undefined variable — a typo, a register only a later step binds, a field
+`result` does not have — positioned at the expression. `apply` would find the
+same name undefined only after the command ran. Only an undefined name is
+reported: `nope is defined` and `nope | default(false)` stay legal, as they are
+at `apply`, and an error that depends on the real output (`result.stdout |
+int` on an empty string) is left to `apply`. An expression that reads a
+`register` is excused, as a field that reads one is (D14): its value is a
+placeholder until the step that registers it runs. The stand-in values decide
+which branch is taken, so a name behind a short-circuit they skip
+(`result.rc != 0 and nope`) is not seen until `apply`: the check misses in
+the honest direction, never refusing an expression `apply` would accept.
+A register that only a later step binds is noted as such; the note about
+the `use` boundary (§3.1) is kept for a name bound inside a component.
+
 **A register for a step that never ran.** A step skipped by `when`, by
 `unless`, by `creates` or by tags still binds its `register` — that is what
 makes a later `when: x.skipped` readable instead of a failure on an undefined
@@ -2049,6 +2066,7 @@ and nothing else.
 | A field, a `name`, a `vars` value, **or the body of a `.j2` the step renders** reads a `register` during `validate` or `plan` | The name holds the placeholder, so a filter that needs real output — `{{ r.stdout \| trim \| int }}` on an empty string — can fail on a value `apply` never sees. That failure is not a problem: `validate` does not report it, and `apply`'s pre-walk does not stop on it. Only the field that reads a register is excused; a typo in another field of the same step is still an error. A step with such a field does not have its action body type-checked, because a `mode` or a port rendered from a placeholder is a value `apply` never sees. `plan` reports the step `would run (unprobed)` without probing it, because its fields are placeholders and a gate rendered from them answers for the wrong value. A `vars` value that reads a register is **register-derived**: it binds the empty string if it would not render, and anything that reads it later is treated exactly like a reader of the register itself, `when` included. `apply` renders the real values; a render that fails there stops the walk, exit 3 (below). A name stays register-derived for the rest of the run even if a later `vars` sets it again. The error that causes is in the honest direction: an extra `unprobed`, never a verdict plan cannot have (D14). The same holds for the *bytes* of a `.j2` file and not only the fields of the step: a template body that reads a register is not rendered and its step is unprobed. Rendering it produced a `would change` with the placeholder's empty string in the diff — a fabricated change, which is the one answer worse than none |
 | A parent's `when` reads a `register` bound inside a `use`d component | An error at `validate`, like any other name the child set: the child's scope does not leak back (§3.1). It is not a result waiting to run, so it is not reported unprobed, and `apply` is not the first command to find it undefined |
 | A step's `when`, `changed_when` or `failed_when` reads the `register` that same step declares, with no earlier binding of the name in reach | An error at `validate` (§4), noted with `result`. It is not a result waiting to run — the step's own register binds after all three — so it is not reported unprobed, and `apply` is not the first command to find it undefined, after the step's command has already run |
+| `changed_when` or `failed_when` reads a name that is not defined — a typo, a later step's register, `result.exit_code` | An error at `validate` (§4), found by evaluating the expression with a stand-in `result`. Only an undefined name is reported, so `is defined` and `default` stay legal; an expression that reads a `register` is excused, because its value is a placeholder until that step runs (D14) |
 | A step's own command times out (its `timeout`) versus provision's `--deadline` kills it | Both report `rc: 124` — `timeout(1)`'s code (see `--deadline` above) — because either way the step was killed, not exited. `register.timed_out` is `true` in both; it does not distinguish the two, only "killed" from "exited". A step whose own command legitimately runs `timeout(1)` internally and exits 124 on its own reports `timed_out: false`, because it exited (D22) |
 | Non-UTF-8 in stdout | Lossy in both the display and the `register`. Exact bytes were the earlier rule and were dropped: a `register` holding bytes breaks `result.stdout == "yes"`, which is the only thing a register is for |
 | provision's own stdout is closed early — `provision list tasks/ \| head -3` | The write is dropped and the run exits `0`. Piping into `head` is ordinary use, and the reader asking for less is not an error. Rust ignores `SIGPIPE`, so a closed pipe arrives as an `EPIPE` write error and the `println!` macro *panics* on it — which is what this used to do, with a backtrace, on a command a person had every reason to pipe. **The signal stays ignored rather than being restored to its default**, which is the usual one-line fix: this process also writes a sudo password into a child's stdin and depends on that write returning `EPIPE` instead of killing the run (§7), so the printing is what changes. The step sinks (§9.1, §9.3) already dropped failed writes. `--stream`'s copy of a step's own output did not — it went through `print!` and panicked the same way, killing the child with SIGPIPE and losing the capture — and now drops them too; the capture is whole either way |
