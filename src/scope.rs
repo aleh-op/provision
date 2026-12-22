@@ -77,6 +77,11 @@ impl Scope {
         self.own.insert(key.into(), value);
     }
 
+    /// The names this scope bound itself — not inherited ones.
+    pub(crate) fn own_names(&self) -> impl Iterator<Item = &String> {
+        self.own.keys()
+    }
+
     /// Whether this scope, or a parent it inherited from, set `key` — a `vars`
     /// value or a `register` result. Facts, CLI vars and props are not asked:
     /// the question is what the plan itself has bound so far, and a child's
