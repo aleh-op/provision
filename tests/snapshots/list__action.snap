@@ -9,3 +9,4 @@ expression: out
     dest                    required            the directory the checkout lives in
     ref                     optional            tag, sha, or branch; default: the remote's default branch
     depth                   optional            shallow; requires a `ref` naming a tag or a commit
+    previous_repos          optional            URLs this repository was known by before; a matching origin is repointed

@@ -5095,6 +5095,58 @@ fn a_dest_whose_origin_is_another_repository_fails() {
     let (code, out) = apply(dir.path(), "git.yml", &theirs);
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("origin"), "{out}");
+    assert!(out.contains("previous_repos"), "{out}");
+}
+
+// #129: a repository that moved is declared with `previous_repos`, and the
+// checkout of its old URL is repointed rather than refused.
+#[test]
+fn a_dest_whose_origin_is_a_previous_url_is_repointed_and_converges() {
+    let remote = Remote::new();
+    let dir = tempfile::tempdir().unwrap();
+    let old = remote.url();
+    let first = git_vars(&remote, Some("light"));
+    let (code, out) = apply(dir.path(), "git.yml", &as_args(&first));
+    assert_eq!(code, 0, "{out}");
+
+    let moved = remote.root().join("moved.git");
+    std::fs::rename(remote.path(), &moved).unwrap();
+    let new = moved.display().to_string();
+    let args = [
+        "--var".to_string(),
+        format!("repo={new}"),
+        "--var".to_string(),
+        "reference=light".to_string(),
+        "--var".to_string(),
+        format!("previous={old}"),
+    ];
+    let args = as_args(&args);
+
+    let fixture_path = fixture("git_moved.yml");
+    let mut plan_args = vec!["plan", fixture_path.to_str().unwrap()];
+    plan_args.extend_from_slice(&args);
+    let out = run_in(dir.path(), &plan_args);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        line_for(&text, "The checkout").contains("would change"),
+        "{text}"
+    );
+    assert!(text.contains(&format!("origin {old} → {new}")), "{text}");
+
+    let (code, out) = apply(dir.path(), "git_moved.yml", &args);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(verdict(&out, "The checkout"), "changed", "{out}");
+    assert_eq!(rev_of(&checkout_in(dir.path()), "--git-dir"), ".git");
+    let origin = Command::new("git")
+        .args(["-C", checkout_in(dir.path()).to_str().unwrap()])
+        .args(["remote", "get-url", "origin"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&origin.stdout).trim(), new);
+
+    let (code, out) = apply(dir.path(), "git_moved.yml", &args);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(verdict(&out, "The checkout"), "ok", "{out}");
 }
 
 #[test]

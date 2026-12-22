@@ -28,6 +28,9 @@ steps:
       repo: https://github.com/aleh-op/rust-quality.git
       dest: "{{ rq_dir }}"
       ref: "{{ rq_ref }}"
+      # Caches cloned before the account rename (#129).
+      previous_repos:
+        - https://github.com/alehatsman/rust-quality.git
 
   # rq/tools. Installs cargo-nextest, cargo-deny and cargo-machete and adds the
   # clippy and rustfmt rustup components, then verifies. From source unless

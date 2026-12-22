@@ -1,0 +1,13 @@
+---
+# `git.yml` after the repository moved: `previous` is the URL the checkout
+# was cloned from (spec §6.8, #129).
+- vars:
+    scratch: "{{ env.PROVISION_SCRATCH }}"
+
+- name: The checkout
+  git:
+    repo: "{{ repo }}"
+    dest: "{{ scratch }}/deep/nest/checkout"
+    ref: "{{ reference }}"
+    previous_repos:
+      - "{{ previous }}"

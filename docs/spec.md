@@ -1116,6 +1116,8 @@ git:
   dest: ~/.config/tmux/plugins/tpm
   ref: v3.1.0                  # tag, sha, or branch; default: the remote's default branch
   depth: 1                     # shallow; requires a `ref` naming a tag or a commit
+  previous_repos:              # optional; URLs this repository was known by before
+    - https://github.com/old-owner/tpm
 ```
 
 - **State is "HEAD of `dest` is `ref`."** `dest` missing: clone, check out
@@ -1140,6 +1142,19 @@ git:
   `origin` is a different URL, or one with a dirty working tree. Provision
   does not throw away work it did not do. Detached HEAD at the right commit
   is fine and is what a tag checkout leaves behind.
+- **A repository that moved is declared, not fixed by hand (#129).**
+  `previous_repos` lists URLs the same repository was known by, compared the
+  way `repo` is (a trailing slash and `.git` are ignored). A `dest` whose
+  `origin` matches one has `origin` repointed to `repo` with `git remote
+  set-url`, after the dirty check and before the ref is converged, and is
+  `changed`: `origin <old> → <repo>`, followed by what the ref convergence
+  reports. Under `plan` the repoint is a known change, so the step is
+  `changed` even where the ref alone would be `ok` or `unknown`. An `origin`
+  matching neither `repo` nor an entry still fails, and the message names
+  both ways out: list the old URL in `previous_repos`, or point `dest`
+  elsewhere. The list is the author's word that the URLs are one repository;
+  provision does not check it, because a rename and a different repository
+  look the same from a local clone.
 - **Full clones by default. `depth: N` asks for a shallow one, and only for
   a pinned `ref`.** Amended 2026-10-12: "the fleet's repositories are small"
   stopped being true when a plan pinned a benchmark corpus — a repository
