@@ -1,0 +1,23 @@
+---
+# §6.10: an `entry` on a key that holds something other than a dict fails;
+# `-dict-add` would replace the whole value (#131).
+description: defaults entry on a scalar key
+
+steps:
+  - vars:
+      plist: "{{ env.PROVISION_SCRATCH }}/provision-entry"
+
+  - name: A scalar
+    defaults:
+      domain: "{{ plist }}"
+      key: Plain
+      type: string
+      value: hello
+
+  - name: Entry on the scalar
+    defaults:
+      domain: "{{ plist }}"
+      key: Plain
+      entry: x
+      type: string
+      value: y

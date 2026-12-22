@@ -5334,6 +5334,48 @@ fn defaults_applies_twice_changed_then_ok() {
     );
 }
 
+// #131: one entry of a dict, read back through plutil, converges and leaves
+// the dict's other entries alone.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_defaults_dict_entry_applies_changed_then_ok() {
+    let dir = tempfile::tempdir().unwrap();
+    let steps = ["First entry", "Second entry", "Dotted key"];
+
+    let (code, first) = apply(dir.path(), "defaults_entry.yml", &[]);
+    assert_eq!(code, 0, "{first}");
+    for step in steps {
+        assert!(line_for(&first, step).contains("changed"), "{first}");
+    }
+
+    let (code, second) = apply(dir.path(), "defaults_entry.yml", &[]);
+    assert_eq!(code, 0, "{second}");
+    for step in steps {
+        assert_eq!(verdict(&second, step), "ok", "{second}");
+    }
+
+    let plist = dir.path().join("provision-entry.plist");
+    let out = Command::new("plutil")
+        .args(["-p", plist.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains(r#""Quit Baldur's Gate 3" => "@~^q""#),
+        "{text}"
+    );
+    assert!(text.contains(r#""Save As…" => "@S""#), "{text}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_defaults_entry_on_a_key_that_is_not_a_dict_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, out) = apply(dir.path(), "defaults_entry_not_dict.yml", &[]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("Plain holds a string, not a dict"), "{out}");
+}
+
 #[test]
 fn a_no_probe_plan_lists_one_line_per_defaults_key() {
     let dir = tempfile::tempdir().unwrap();

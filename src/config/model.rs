@@ -447,6 +447,11 @@ pub(crate) static DEFAULTS: ActionDoc = ActionDoc {
         f("key", "required", "the preference key"),
         f("type", "required", "bool | int | float | string"),
         f("value", "required", "the value, in that type"),
+        f(
+            "entry",
+            "optional",
+            "one entry of the dict `key` names; `type` and `value` are the entry's",
+        ),
         f("current_host", "optional", "`defaults -currentHost`"),
     ],
     shape: None,
