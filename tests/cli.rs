@@ -2095,7 +2095,9 @@ fn a_step_reading_its_own_register_is_refused_before_anything_runs() {
     std::fs::write(
         &path,
         format!(
-            "- name: self read\n  shell: \"touch {}\"\n  register: selfreg\n  changed_when: selfreg.rc == 0\n",
+            // Single quotes: in a double-quoted YAML scalar a Windows path's
+            // `\U` is an escape, and the file fails to parse.
+            "- name: self read\n  shell: 'touch {}'\n  register: selfreg\n  changed_when: selfreg.rc == 0\n",
             marker.display()
         ),
     )
@@ -2186,7 +2188,8 @@ fn an_undefined_name_in_a_judge_expression_is_refused_before_anything_runs() {
     std::fs::write(
         &path,
         format!(
-            "- name: typo\n  shell: \"touch {}\"\n  changed_when: nope.rc == 0\n",
+            // Single quotes, for the Windows path (see above).
+            "- name: typo\n  shell: 'touch {}'\n  changed_when: nope.rc == 0\n",
             marker.display()
         ),
     )
