@@ -72,7 +72,7 @@ Open, and all of it the owner's — none of it can close from this machine:
   mooncake stays installed everywhere: a tool, not a dependency.
   `--keep-going` built — spec §8, `main.rs` and `expand.rs`.
 - ~~A tag~~ — `v0.9.1`, `v0.9.2` and `v0.10.0` are all cut. `main` lives at
-  `github.com/alehatsman/provision`, public since 2026-09-08.
+  `github.com/aleh-op/provision`, public since 2026-09-08.
 - go-quality drops `name:` and `version:` from every preset and tags. Both
   are root keys provision rejects, and it stays strict: a `version:` in a
   file provision would never read is a lie to the reader. Then moongit's
@@ -90,7 +90,7 @@ owner's. The dotfiles justfile stays until `tasks/` replaces it.
 
 This repo is D17's first consumer: its own `justfile` is gone, replaced by
 `tasks/`, and its quality gate is
-[rust-quality](https://github.com/alehatsman/rust-quality), pinned in
+[rust-quality](https://github.com/aleh-op/rust-quality), pinned in
 `tasks/tools.yml` and `use`d by file path from that checkout -- each gate task
 is a `description:` and one `use:` line, not a script called by path.
 `provision apply tasks/ci.yml` is what runs before a push.
