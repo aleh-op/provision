@@ -1090,7 +1090,8 @@ assert:
 - Always reports `ok` or `failed`. Plan runs asserts unless `--plan-no-probe`.
 - `command` runs like a `shell` script, with the step's `env`, `cwd` and
   `sudo` (§4): a readiness check reaches the same service the step around it
-  is configuring. `expr` spawns nothing and reads only the scope.
+  is configuring. `expr` spawns nothing and reads only the scope. `validate`
+  checks its syntax and the names it reads, as it does for `failed_when` (§8).
 - **A failing assert does not stop a `plan` walk.** Apply stops at the first
   failure; plan never does. Plan has not done the work, so an assert about
   work not yet done — "verify the key is present", before the step that

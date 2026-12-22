@@ -185,6 +185,16 @@ fn validate_rejects_what_only_plan_or_apply_used_to() {
     assert_positioned(&out);
 }
 
+// #150: `plan` evaluates an assert's `expr`, so `validate` has to check it.
+#[test]
+fn validate_checks_an_assert_expr() {
+    let (code, out) = validate("assert_expr_errors.yml");
+    assert_eq!(code, EXIT_VALIDATION, "{out}");
+    assert!(out.contains("assert_expr_errors.yml:3:"), "{out}");
+    assert!(out.contains("undefined variable `nope`"), "{out}");
+    assert!(out.contains("2 problems"), "{out}");
+}
+
 #[test]
 fn snapshot_three_problems_across_two_files() {
     // Spec §8: validate collects every problem in one pass rather than

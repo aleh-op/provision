@@ -1,0 +1,16 @@
+- name: Does not parse
+  assert:
+    expr: "1 =="
+
+- name: Reads a name nothing binds
+  assert:
+    expr: "nope == 1"
+
+- name: Reads a register, which binds later
+  shell: echo x
+  changed_when: false
+  register: made
+
+- name: Fine
+  assert:
+    expr: "made.rc == 0"

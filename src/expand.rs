@@ -1864,26 +1864,28 @@ impl Expander {
         });
     }
 
-    /// #132: syntax alone let an undefined name in `changed_when` or
-    /// `failed_when` through, and `apply` met it only after the command ran.
-    /// Evaluate both the way the judge will — this scope plus `result` — with
-    /// zero values standing in for the output, and report only an undefined
-    /// name. `when` is not here: `condition` already evaluated it.
+    /// #132, #150: syntax alone lets an undefined name in `changed_when`,
+    /// `failed_when` or an assert's `expr` through to `plan` or `apply`.
+    /// Evaluate each the way the judge will — this scope, plus `result` for the
+    /// first two — and report only an undefined name. `when` is not here:
+    /// `condition` already evaluated it.
     ///
     /// Not under the executing walk: by then the pre-walk has asked. And not
     /// for an expression that reads a register, whose value is a placeholder
     /// until its step runs (D14).
     ///
-    /// Returns whether both passed.
+    /// Returns whether all passed.
     fn check_judge_names(&mut self, step: &Step<'static>, scope: &Scope) -> bool {
         if self.mode.executes() {
             return true;
         }
         let mut ok = true;
-        for e in [step.mods.changed_when, step.mods.failed_when]
-            .into_iter()
-            .flatten()
-        {
+        for (node, reads_result) in [
+            (step.mods.changed_when, true),
+            (step.mods.failed_when, true),
+            (model::assert_expr(step), false),
+        ] {
+            let Some(e) = node else { continue };
             let Ok(src) = e.as_scalar_string() else {
                 continue; // the syntax check reported it
             };
@@ -1891,7 +1893,9 @@ impl Expander {
                 continue;
             }
             let mut judged = scope.ctx_map();
-            judged.insert("result".to_string(), result_value(None, &Status::Ok));
+            if reads_result {
+                judged.insert("result".to_string(), result_value(None, &Status::Ok));
+            }
             let Some(m) = self.engine.undefined_in(&src, &Value::from(judged)) else {
                 continue;
             };
