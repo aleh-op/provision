@@ -1259,10 +1259,15 @@ download:
 - Plan: never fetches. `would change` when `dest` is missing or the hash
   differs; nothing else is knowable without the network and nothing else is
   claimed.
-- **Transport is `curl`**, executed from PATH, with `-fsSL --retry 0`, and
-  **`retry` (§4) is a validation error on the step** — so a fetch is tried
-  exactly once and a flaky network fails the step. The same trade as `git`
-  above, named here because `--retry 0` makes it total. Every fleet OS
+- **Transport is `curl`**, executed from PATH, with `-fsSL --retry 3`.
+  **`retry` (§4) is a validation error on the step**, so curl's own is the
+  only retry: up to three more attempts, with curl's backoff, on what curl
+  calls transient — a timeout, or HTTP 408, 429, 500, 502, 503 or 504. A
+  refused connection, a failed DNS lookup and any other 4xx are answers, not
+  weather, and fail at once. Amended for #122: this was `--retry 0` while
+  the step's `retry` repeated the whole fetch and two loops stacked would
+  have multiplied; #91 removed that loop, which left the `0` trading against
+  nothing on the documented bootstrap path. Every fleet OS
   ships curl (Windows since 1803) and a static binary that carries its own
   TLS stack and certificate handling is the wrong trade for a fetch the
   shell already does well. What the action adds is the hash and the

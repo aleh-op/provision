@@ -164,12 +164,12 @@ impl Spec {
         };
         let tmp = staged.path().display().to_string();
 
-        // `--retry 0`: the step's own `retry` (§4) repeats the whole
-        // fetch-and-hash, and two retry mechanisms stacked would multiply.
+        // `--retry 3`: the step cannot take `retry` (§4, §6.9), so curl's
+        // retry on transient errors is the only one there is (#122).
         // `-f` makes a non-2xx an error instead of a saved error page, `-L`
         // follows redirects, `-sS` is quiet but keeps the reason on stderr.
         if let Some(bad) = ctx.perform(
-            &["curl", "-fsSL", "--retry", "0", "-o", &tmp, &self.url],
+            &["curl", "-fsSL", "--retry", "3", "-o", &tmp, &self.url],
             false,
         ) {
             return bad;
