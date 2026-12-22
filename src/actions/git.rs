@@ -25,6 +25,9 @@ pub(crate) struct Spec {
     /// `depth: N` — a shallow checkout of a pinned ref (spec §6.8). `None`
     /// is a full clone, which is still what a plan gets by saying nothing.
     pub depth: Option<u32>,
+    /// URLs this repository was known by before (spec §6.8, #129). An origin
+    /// matching one is repointed to `repo` instead of refused.
+    pub previous_repos: Vec<String>,
 }
 
 /// What a ref turned out to be, once the repository was asked.
@@ -113,11 +116,22 @@ pub(crate) fn parse(
         None => None,
     };
 
+    let mut previous_repos = Vec::new();
+    if let Some(list) = body.get("previous_repos") {
+        for n in list.as_seq()? {
+            let Some(url) = render(n.as_str()?) else {
+                return Ok(None);
+            };
+            previous_repos.push(url.trim().to_string());
+        }
+    }
+
     Ok(Some(Spec {
         repo: repo.trim().to_string(),
         dest: expanduser_in(ctx, dest.trim()),
         reference,
         depth,
+        previous_repos,
     }))
 }
 
@@ -248,9 +262,27 @@ impl Spec {
         }
         // Spec §6.8: fails, never resets. Both checks come before anything
         // that could move HEAD.
-        if let Some(bad) = self.guard(ctx) {
+        let moved = match self.guard(ctx) {
+            Ok(moved) => moved,
+            Err(bad) => return bad,
+        };
+        let Some(old) = moved else {
+            return self.converge(ctx, act);
+        };
+        if act
+            && let Some(bad) = ctx.perform(
+                &[
+                    "git", "-C", &self.dest, "remote", "set-url", "origin", &self.repo,
+                ],
+                ctx.sudo,
+            )
+        {
             return bad;
         }
+        repointed(self.converge(ctx, act), &old, &self.repo)
+    }
+
+    fn converge(&self, ctx: &Ctx<'_>, act: bool) -> Effect {
         match self.kind(ctx) {
             Kind::Pinned => self.converge_pinned(ctx, act),
             Kind::Branch => self.converge_branch(ctx, act),
@@ -293,19 +325,22 @@ impl Spec {
     }
 
     /// The two conditions §6.8 fails on, asked before anything moves.
-    fn guard(&self, ctx: &Ctx<'_>) -> Option<Effect> {
-        match self.origin_url(ctx) {
-            Some(url) if same_repo(&url, &self.repo) => {}
+    /// `Ok(Some(url))` is an origin listed in `previous_repos`, to repoint.
+    fn guard(&self, ctx: &Ctx<'_>) -> std::result::Result<Option<String>, Effect> {
+        let moved = match self.origin_url(ctx) {
+            Some(url) if same_repo(&url, &self.repo) => None,
+            Some(url) if self.previous_repos.iter().any(|p| same_repo(&url, p)) => Some(url),
             Some(url) => {
-                return Some(Effect::fail(format!(
-                    "{} has origin {url}, not {}",
+                return Err(Effect::fail(format!(
+                    "{} has origin {url}, not {} — if the repository moved, list {url} \
+                     in `previous_repos`; otherwise point `dest` elsewhere",
                     self.dest, self.repo
                 )));
             }
             None => {
-                return Some(Effect::fail(format!("{} has no `origin`", self.dest)));
+                return Err(Effect::fail(format!("{} has no `origin`", self.dest)));
             }
-        }
+        };
         // Tracked modifications only. The guard exists so provision does not
         // throw away work it did not do, and a checkout cannot destroy an
         // untracked file — if one genuinely collides with the target ref, git
@@ -314,12 +349,12 @@ impl Spec {
             .git(ctx, &["status", "--porcelain", "--untracked-files=no"])
             .is_some_and(|g| g.rc == 0 && !g.stdout.iter().all(u8::is_ascii_whitespace));
         if dirty {
-            return Some(Effect::fail(format!(
+            return Err(Effect::fail(format!(
                 "{} has uncommitted changes; provision will not discard them",
                 self.dest
             )));
         }
-        None
+        Ok(moved)
     }
 
     fn head(&self, ctx: &Ctx<'_>) -> Option<String> {
@@ -563,6 +598,17 @@ impl Spec {
             &["git", "-C", &self.dest, "checkout", "--quiet", name, "--"],
             ctx.sudo,
         )
+    }
+}
+
+/// The ref's verdict with the repoint in front (spec §6.8). The repoint is a
+/// change whatever the ref says, so `ok` and `unknown` become `changed`.
+fn repointed(effect: Effect, old: &str, new: &str) -> Effect {
+    let line = format!("origin {old} → {new}");
+    match effect {
+        Effect::Ok | Effect::Unknown | Effect::Changed(None) => Effect::Changed(Some(line)),
+        Effect::Changed(Some(d)) => Effect::Changed(Some(format!("{line}\n{d}"))),
+        other => other,
     }
 }
 

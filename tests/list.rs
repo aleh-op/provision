@@ -371,7 +371,7 @@ fn list_json_with_no_path_dumps_the_whole_vocabulary() {
         .iter()
         .map(|f| f["name"].as_str().unwrap())
         .collect();
-    assert_eq!(fields, ["repo", "dest", "ref", "depth"]);
+    assert_eq!(fields, ["repo", "dest", "ref", "depth", "previous_repos"]);
     assert_eq!(git["fields"][0]["need"], "required");
 
     // The envelope, which is the point of the issue.

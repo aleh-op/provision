@@ -406,6 +406,11 @@ pub(crate) static GIT: ActionDoc = ActionDoc {
             "optional",
             "shallow; requires a `ref` naming a tag or a commit",
         ),
+        f(
+            "previous_repos",
+            "optional",
+            "URLs this repository was known by before; a matching origin is repointed",
+        ),
     ],
     shape: None,
 };
