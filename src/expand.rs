@@ -491,6 +491,19 @@ impl Expander {
             return;
         }
 
+        // Before `when`, not after: whether a step reads its own register is
+        // a property of the step as written, and a `when: false` today is a
+        // `when: true` on the next machine.
+        if !step.is_structural()
+            && let Some(d) = self.reads_own_register(step, scope)
+        {
+            self.diags.push(d);
+            // Bound anyway, so a later step that reads the name is judged on
+            // its own and this one fault is not reported again as theirs.
+            self.bind_register(step, scope, None, &Status::WouldRunUnprobed);
+            return;
+        }
+
         match self.condition(step, scope) {
             Cond::False => {
                 let status = Status::Skipped("when: false".into());
@@ -605,6 +618,33 @@ impl Expander {
             Ok(false) => Cond::False,
             Err(d) => Cond::Error(d),
         }
+    }
+
+    /// Spec §4: `register` binds last, so a step's own `when`, `changed_when`
+    /// and `failed_when` run before its name exists. The expressions were
+    /// only syntax-checked before `apply`, so a step reading its own register
+    /// passed `validate` and `plan`, ran its command, and only then failed on
+    /// an undefined name (#128).
+    ///
+    /// Only when nothing in reach binds the name yet: an earlier binding is
+    /// what the read gets at `apply`, and that is legal.
+    fn reads_own_register(&self, step: &Step<'static>, scope: &Scope) -> Option<Diag> {
+        let reg = step.mods.register.and_then(|n| n.as_str().ok())?;
+        if scope.ctx_map().contains_key(reg) {
+            return None;
+        }
+        model::expression_fields(step).into_iter().find_map(|e| {
+            let src = e.as_scalar_string().ok()?;
+            let names = self.engine.undeclared(&src)?;
+            names.contains(reg).then(|| {
+                e.err(format!("a step cannot read its own register `{reg}`"))
+                    .with_note(
+                        "`register` binds after `when`, `changed_when` and `failed_when` \
+                         (§4) — in `changed_when` and `failed_when` this step's own result \
+                         is `result`",
+                    )
+            })
+        })
     }
 
     fn reads_a_register(&self, expr: &str, scope: &Scope) -> bool {
