@@ -1,0 +1,44 @@
+---
+# Plan-only. Spec §10 / D14 (#123): a `when` that reads a register is
+# unprobed only when the register can change the answer. Each step's name
+# says its expected plan verdict.
+- vars:
+    off: false
+    on: true
+
+- name: Registers a result the rest gate on
+  shell: "true"
+  changed_when: "true"
+  register: r
+
+- name: skipped false-and-register
+  shell: "true"
+  when: off and r.changed
+
+- name: would-run true-or-register
+  shell: "true"
+  when: on or r.changed
+
+- name: unprobed register-and-false
+  shell: "true"
+  when: r.changed and off
+
+- name: unprobed true-and-register
+  shell: "true"
+  when: on and r.changed
+
+- name: unprobed false-or-register
+  shell: "true"
+  when: off or r.changed
+
+# A register-derived name (D14, #16) is treated the same way.
+- vars:
+    out: "{{ r.stdout }}"
+
+- name: skipped false-and-derived
+  shell: "true"
+  when: off and out == ''
+
+- name: unprobed true-and-derived
+  shell: "true"
+  when: on and out == ''

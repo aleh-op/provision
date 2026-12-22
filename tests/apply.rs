@@ -1474,6 +1474,50 @@ fn a_when_reading_a_register_stays_unprobed_under_plan() {
 }
 
 #[test]
+fn a_when_the_rest_of_the_condition_decides_is_not_unprobed() {
+    // #123 / spec §10: `props.active and r.changed` with `props.active`
+    // false came out `would run (unprobed)`, and on a stop plan that read as
+    // a restart about to happen. The register only makes a step unprobed
+    // when it can change the answer, and evaluation is left to right.
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture("register_short_circuit.yml");
+    let out = run_in(
+        dir.path(),
+        &["plan", path.to_str().unwrap(), "--json", "--color=never"],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let rows: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).expect(l))
+        .collect();
+    let got: Vec<(String, String)> = rows
+        .iter()
+        .filter(|r| r["event"] == "step")
+        .map(|r| {
+            (
+                r["name"].as_str().unwrap().to_string(),
+                r["status"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let want = [
+        ("Registers a result the rest gate on", "would_run"),
+        ("skipped false-and-register", "skipped"),
+        ("would-run true-or-register", "would_run"),
+        ("unprobed register-and-false", "would_run_unprobed"),
+        ("unprobed true-and-register", "would_run_unprobed"),
+        ("unprobed false-or-register", "would_run_unprobed"),
+        ("skipped false-and-derived", "skipped"),
+        ("unprobed true-and-derived", "would_run_unprobed"),
+    ];
+    let want: Vec<(String, String)> = want
+        .iter()
+        .map(|(n, s)| (n.to_string(), s.to_string()))
+        .collect();
+    assert_eq!(got, want, "{stdout}");
+}
+
+#[test]
 fn a_filter_on_a_register_is_unprobed_until_apply_computes_it() {
     // Regression test for #16: `{{ crc.stdout | trim | int }}` failed
     // validate, plan and apply's pre-walk on the placeholder's empty string.
