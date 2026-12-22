@@ -108,6 +108,19 @@ SIGTERM and bounds one with `--deadline` (D24). That is the first time the
 contract phase 7 built has been used by a runner. It is not moongit, so D19's
 reopen check reads it as partial credit.
 
+**The gate cannot say whether a given test ran (#126), and that is
+accepted.** `tasks/ci.yml` is one `use`, and the rust-quality component it
+uses is one `shell` step, so the stream and the job log both read `1 step ·
+1 ok`. provision captures a shell step's output, and `cargo test`'s counts
+and skip lines go with it. A test that degrades to a no-op — `#[ignore]`,
+an env or `cfg` gate, a `--skip` that matches nothing — passes the gate
+exactly as a test that ran. #52 (six container tests that ran nowhere) and
+#107 (were the `service` tests skipped on `ubuntu-latest`?) are this shape.
+So "does test X run in CI" is answered by a probe, not by the gate: a
+throwaway branch whose CI prints what is needed, as #109 did for #107. The
+fix belongs upstream — a test count in rust-quality's findings, or its
+`ci.yml` split into steps — and is that repo's call.
+
 The first cold run paid for itself twice. It found that a file cannot both
 create a `use` path and use it (#27), which the dogfood on a warm machine
 could not have shown, and the Windows job found a unit test asserting a Unix
