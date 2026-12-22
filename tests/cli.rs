@@ -2135,6 +2135,80 @@ fn a_step_reading_its_own_register_is_refused_even_when_gated_off() {
     assert!(text.contains("its own register `r`"), "{text}");
 }
 
+// #138: a gated-off `import` is walked shape-only, and that walk skipped the
+// check — the subtree a `when: false` hides here runs on the next machine.
+#[test]
+fn a_step_reading_its_own_register_inside_a_gated_off_import_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("ran");
+    std::fs::write(
+        dir.path().join("child.yml"),
+        "- name: inner\n  shell: \"true\"\n  register: r\n  changed_when: r.rc == 0\n",
+    )
+    .unwrap();
+    let path = dir.path().join("plan.yml");
+    std::fs::write(
+        &path,
+        format!(
+            "- name: first\n  shell: 'touch {}'\n- name: gated\n  import: child.yml\n  when: false\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let p = path.display().to_string();
+    for args in [
+        vec!["validate", &p],
+        vec!["plan", "--plan-no-probe", &p],
+        vec!["apply", &p],
+    ] {
+        let (code, text) = run_text(&args);
+        assert_eq!(code, EXIT_VALIDATION, "{args:?}: {text}");
+        assert!(
+            text.contains("child.yml:4:17: a step cannot read its own register `r`"),
+            "{args:?}: {text}"
+        );
+    }
+    assert!(!marker.exists(), "apply ran a command before refusing");
+}
+
+#[test]
+fn reading_an_earlier_binding_inside_a_gated_off_import_is_legal() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("child.yml"),
+        "- name: first\n  shell: \"true\"\n  register: r\n  changed_when: false\n- name: second\n  shell: \"true\"\n  register: r\n  changed_when: r.rc == 0\n",
+    )
+    .unwrap();
+    let path = dir.path().join("plan.yml");
+    std::fs::write(&path, "- name: gated\n  import: child.yml\n  when: false\n").unwrap();
+    let (code, text) = run_text(&["validate", &path.display().to_string()]);
+    assert_eq!(code, 0, "{text}");
+}
+
+/// A gated subtree binds nothing, so a name it declares is no earlier binding
+/// for a step after it.
+#[test]
+fn a_register_declared_in_a_gated_off_import_does_not_excuse_a_later_step() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("child.yml"),
+        "- name: inner\n  shell: \"true\"\n  register: r\n  changed_when: false\n",
+    )
+    .unwrap();
+    let path = dir.path().join("plan.yml");
+    std::fs::write(
+        &path,
+        "- name: gated\n  import: child.yml\n  when: false\n- name: live\n  shell: \"true\"\n  register: r\n  changed_when: r.rc == 0\n",
+    )
+    .unwrap();
+    let (code, text) = run_text(&["validate", &path.display().to_string()]);
+    assert_eq!(code, EXIT_VALIDATION, "{text}");
+    assert!(
+        text.contains("plan.yml:7:17: a step cannot read its own register `r`"),
+        "{text}"
+    );
+}
+
 #[test]
 fn a_step_reading_its_own_register_inside_a_use_gets_the_self_note() {
     let dir = tempfile::tempdir().unwrap();

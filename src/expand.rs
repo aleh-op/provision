@@ -154,6 +154,10 @@ pub(crate) struct Expander {
     /// exist here and failing on those is precisely the mooncake #191 class
     /// D7's ordering exists to prevent.
     shape_only: bool,
+    /// Registers declared by earlier steps of the current shape-only walk.
+    /// Nothing binds there, so these stand in for an earlier binding when a
+    /// step reads its own register name (§4, #138). Empty outside it.
+    shape_registers: BTreeSet<String>,
     /// Set while the walk is inside an `import` or `use` whose own `when`
     /// names the os. Spec §3.1: such a `when` "applies to every imported
     /// step", and §6.10's `defaults` gate is the one rule that reads a
@@ -195,6 +199,7 @@ impl Expander {
             deadline: None,
             shape_incomplete: false,
             shape_only: false,
+            shape_registers: BTreeSet::new(),
             os_gated: false,
             seen_tags: BTreeSet::new(),
         }
@@ -481,8 +486,16 @@ impl Expander {
                     _ => {}
                 }
                 self.os_gated = outer;
-            } else if self.strict {
-                self.check_strict_gate(step);
+            } else {
+                if let Some(d) = self.reads_own_register(step, scope) {
+                    self.diags.push(d);
+                }
+                if let Some(reg) = step.mods.register.and_then(|n| n.as_str().ok()) {
+                    self.shape_registers.insert(reg.to_string());
+                }
+                if self.strict {
+                    self.check_strict_gate(step);
+                }
             }
             return;
         }
@@ -552,6 +565,9 @@ impl Expander {
                         _ => {}
                     }
                     (self.shape_only, self.os_gated) = outer;
+                    if !self.shape_only {
+                        self.shape_registers.clear();
+                    }
                 }
                 return;
             }
@@ -657,7 +673,7 @@ impl Expander {
     /// what the read gets at `apply`, and that is legal.
     fn reads_own_register(&self, step: &Step<'static>, scope: &Scope) -> Option<Diag> {
         let reg = step.mods.register.and_then(|n| n.as_str().ok())?;
-        if scope.ctx_map().contains_key(reg) {
+        if self.shape_registers.contains(reg) || scope.ctx_map().contains_key(reg) {
             return None;
         }
         model::expression_fields(step).into_iter().find_map(|e| {
