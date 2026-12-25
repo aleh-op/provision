@@ -550,7 +550,7 @@ fn truncate(s: &str, max: usize) -> String {
     format!("{head}…")
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(crate) struct Mods<'a> {
     pub name: Option<N<'a>>,
     pub when: Option<N<'a>>,
@@ -639,33 +639,24 @@ pub(crate) fn parse_step<'a>(at: N<'a>) -> Result<Step<'a>> {
     };
 
     let body = at.require(key)?;
-    let mut mods = Mods::default();
-    for (name, key_node) in keys {
-        if !modifier_keys().any(|k| k == name) {
-            continue;
-        }
-        let v = at.require(name)?;
-        let _ = key_node;
-        match name {
-            "name" => mods.name = Some(v),
-            "when" => mods.when = Some(v),
-            "unless" => mods.unless = Some(v),
-            "creates" => mods.creates = Some(v),
-            "sudo" => mods.sudo = Some(v),
-            "timeout" => mods.timeout = Some(v),
-            "retry" => mods.retry = Some(v),
-            "env" => mods.env = Some(v),
-            "cwd" => mods.cwd = Some(v),
-            "tags" => mods.tags = Some(v),
-            "register" => mods.register = Some(v),
-            "changed_when" => mods.changed_when = Some(v),
-            "failed_when" => mods.failed_when = Some(v),
-            "raw" => mods.raw = Some(v),
-            "props" => mods.props = Some(v),
-            "optional" => mods.optional = Some(v),
-            _ => unreachable!("modifier list and match are the same set"),
-        }
-    }
+    let mods = Mods {
+        name: at.get("name"),
+        when: at.get("when"),
+        unless: at.get("unless"),
+        creates: at.get("creates"),
+        sudo: at.get("sudo"),
+        timeout: at.get("timeout"),
+        retry: at.get("retry"),
+        env: at.get("env"),
+        cwd: at.get("cwd"),
+        tags: at.get("tags"),
+        register: at.get("register"),
+        changed_when: at.get("changed_when"),
+        failed_when: at.get("failed_when"),
+        raw: at.get("raw"),
+        props: at.get("props"),
+        optional: at.get("optional"),
+    };
 
     Ok(Step {
         at,
@@ -1082,6 +1073,60 @@ pub(crate) fn expression_fields<'a>(step: &Step<'a>) -> Vec<N<'a>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The destructuring has no `..`, so a new field fails the build here, and
+    /// a `MODIFIERS` row with no field fails the comparison.
+    #[test]
+    fn every_modifier_row_has_a_mods_field() {
+        let mut lines: Vec<String> = modifier_keys().map(|k| format!("{k}: {k}")).collect();
+        lines.push("shell: x".into());
+        let doc = crate::yaml::Doc::from_str("t.yml", &lines.join("\n")).unwrap();
+        let step = parse_step(doc.node()).unwrap();
+        let Mods {
+            name,
+            when,
+            unless,
+            creates,
+            sudo,
+            timeout,
+            retry,
+            env,
+            cwd,
+            tags,
+            register,
+            changed_when,
+            failed_when,
+            raw,
+            props,
+            optional,
+        } = step.mods;
+        let fields = [
+            ("name", name),
+            ("when", when),
+            ("unless", unless),
+            ("creates", creates),
+            ("sudo", sudo),
+            ("timeout", timeout),
+            ("retry", retry),
+            ("env", env),
+            ("cwd", cwd),
+            ("tags", tags),
+            ("register", register),
+            ("changed_when", changed_when),
+            ("failed_when", failed_when),
+            ("raw", raw),
+            ("props", props),
+            ("optional", optional),
+        ];
+        assert_eq!(
+            fields.map(|(name, _)| name).to_vec(),
+            modifier_keys().collect::<Vec<_>>()
+        );
+        for (name, at) in fields {
+            let got = at.and_then(|n| n.as_str().ok());
+            assert_eq!(got, Some(name), "`Mods::{name}` reads another key");
+        }
+    }
 
     /// The actions whose `src` the expander checks, and where.
     ///

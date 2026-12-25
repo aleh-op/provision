@@ -115,7 +115,7 @@ pub(crate) struct Done {
 }
 
 impl Done {
-    fn one(status: Status) -> Done {
+    pub(crate) fn one(status: Status) -> Done {
         Done {
             status,
             out: None,
@@ -427,48 +427,14 @@ impl Runner {
         };
         let plain = |r: Acted<Effect>| r.map(|e| (e, None));
         let reached = match &p.action {
-            Action::File(spec) => plain(if act {
-                spec.apply(&ctx)
-            } else {
-                spec.plan(&ctx)
-            }),
-            Action::Json(spec) => plain(if act {
-                spec.apply(&ctx)
-            } else {
-                spec.plan(&ctx)
-            }),
-            Action::Service(spec) => plain(if act {
-                spec.apply(&ctx)
-            } else {
-                spec.plan(&ctx)
-            }),
-            Action::Defaults(spec) => plain(if act {
-                spec.apply(&ctx)
-            } else {
-                spec.plan(&ctx)
-            }),
-            Action::Download(spec) => plain(if act {
-                spec.apply(&ctx)
-            } else {
-                spec.plan(&ctx)
-            }),
-            Action::Git(spec) => plain(if act {
-                spec.apply(&ctx)
-            } else {
-                spec.plan(&ctx)
-            }),
-            Action::Pkg(spec) => plain(if act {
-                spec.apply(&ctx)
-            } else {
-                spec.plan(&ctx)
-            }),
-            Action::Template(spec) => {
-                if act {
-                    spec.apply(&ctx)
-                } else {
-                    spec.plan(&ctx)
-                }
-            }
+            Action::File(spec) => plain(spec.reach(&ctx, act)),
+            Action::Json(spec) => plain(spec.reach(&ctx, act)),
+            Action::Service(spec) => plain(spec.reach(&ctx, act)),
+            Action::Defaults(spec) => plain(spec.reach(&ctx, act)),
+            Action::Download(spec) => plain(spec.reach(&ctx, act)),
+            Action::Git(spec) => plain(spec.reach(&ctx, act)),
+            Action::Pkg(spec) => plain(spec.reach(&ctx, act)),
+            Action::Template(spec) => spec.reach(&ctx, act),
             // Named rather than `_`, because the invariant this arm asserts
             // is only half enforced otherwise. `is_typed` reads the ACTIONS
             // table, so a new typed action is one row — and that row would
@@ -476,7 +442,7 @@ impl Runner {
             // this match and panic at run time. Listing the untyped variants
             // puts the failure back where the rest of the table's drift
             // already fails: the build.
-            Action::Shell { .. } | Action::Cmd(_) | Action::Assert { .. } | Action::Gate => {
+            Action::Shell { .. } | Action::Cmd(_) | Action::Assert { .. } => {
                 unreachable!("is_typed and this match are the same set")
             }
         };
@@ -536,7 +502,7 @@ impl Runner {
                 return Ok(Gate::NoRoot);
             }
             let argv = Interpreter::default_for_host().argv(cmd, false);
-            let out = self.spawn(&gate_context(p), p.timeout, argv, p.sudo)?;
+            let out = self.spawn(p, p.timeout, argv, p.sudo)?;
             match out.how {
                 How::Exited if out.rc == 0 => return Ok(Gate::Skip("unless".into())),
                 // Spec §10: an `unless` that cannot run is an error, not a
@@ -613,25 +579,6 @@ impl Runner {
     }
 }
 
-/// A gate command runs with the step's `sudo`, `env` and `cwd` (spec §4), and
-/// nothing else of the step's: never its retry, never its own gates.
-fn gate_context(p: &Prepared) -> Prepared {
-    Prepared {
-        action: Action::Gate,
-        unless: None,
-        creates: None,
-        cwd: p.cwd.clone(),
-        env: p.env.clone(),
-        sudo: p.sudo,
-        timeout: p.timeout,
-        retry: None,
-        has_changed_when: false,
-        deadline_bound: p.deadline_bound,
-        own_timeout: p.own_timeout,
-        deadline: p.deadline,
-    }
-}
-
 fn no_root() -> Failure {
     Failure::new("this step's `unless` needs root and sudo is not available")
 }
@@ -703,13 +650,11 @@ mod tests {
 
     /// A step whose run clock ran out `ago` before now.
     ///
-    /// `Action::Gate` is the action because none of these tests reaches the
-    /// match that would look at it — they return on the budget check above
-    /// it, which is the branch under test. A real typed action would need a
-    /// `Spec` the branch never reads.
+    /// The action is never looked at: these tests return on the budget check
+    /// above the match that would.
     fn spent(ago: Duration) -> Prepared {
         Prepared {
-            action: Action::Gate,
+            action: Action::Cmd(Vec::new()),
             unless: None,
             creates: None,
             cwd: None,

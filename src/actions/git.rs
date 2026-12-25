@@ -9,12 +9,9 @@
 //! without it an annotated tag compares unequal forever, which looks exactly
 //! like working, just always converging.
 
-use super::{Acted, Ctx, Effect, place};
-use crate::config::model::Step;
-use crate::error::Result;
+use super::{Acted, Ctx, Effect, Fields, Parsed, place};
 use crate::report::Failure;
-use crate::template::{Engine, expanduser_in};
-use minijinja::Value;
+use crate::template::expanduser_in;
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,43 +42,25 @@ enum Kind {
 
 // ── parsing ───────────────────────────────────────────────────────────────
 
-pub(crate) fn parse(
-    step: &Step<'_>,
-    engine: &Engine,
-    ctx: &Value,
-    raw: bool,
-) -> Result<Option<Spec>> {
-    let body = step.body;
-    let render = |src: &str| super::rendered(engine, ctx, raw, src);
+pub(crate) fn parse(f: &Fields<'_, '_>) -> Parsed<Spec> {
+    let repo = f.text(
+        f.require("repo")
+            .map_err(|d| d.with_note("the URL to clone from"))?,
+    )?;
+    let dest = f.text(
+        f.require("dest")
+            .map_err(|d| d.with_note("the directory the checkout lives in"))?,
+    )?;
 
-    let Some(repo_at) = body.get("repo") else {
-        return Err(body
-            .err("`git` requires `repo`")
-            .with_note("the URL to clone from"));
-    };
-    let Some(repo) = render(repo_at.as_str()?) else {
-        return Ok(None);
-    };
-
-    let Some(dest_at) = body.get("dest") else {
-        return Err(body
-            .err("`git` requires `dest`")
-            .with_note("the directory the checkout lives in"));
-    };
-    let Some(dest) = render(dest_at.as_str()?) else {
-        return Ok(None);
-    };
-
-    let reference = match body.get("ref") {
+    let reference = match f.get("ref") {
         Some(n) => {
-            let Some(text) = render(n.as_str()?) else {
-                return Ok(None);
-            };
+            let text = f.text(n)?;
             let text = text.trim().to_string();
             if text.is_empty() {
                 return Err(n
                     .err("`ref` is empty")
-                    .with_note("omit it for the remote's default branch"));
+                    .with_note("omit it for the remote's default branch")
+                    .into());
             }
             Some(text)
         }
@@ -92,25 +71,27 @@ pub(crate) fn parse(
     // tag or a branch is a question only the repository answers (see `kind`),
     // so that half is checked against the remote in `reach`. What parse does
     // know is that *no* ref means the default branch, which is a branch.
-    let depth = match body.get("depth") {
+    let depth = match f.get("depth") {
         Some(n) => {
-            let Some(text) = render(&n.as_scalar_string()?) else {
-                return Ok(None);
-            };
-            let depth: u32 = text
+            let depth: u32 = f
+                .scalar(n)?
                 .trim()
                 .parse()
                 .map_err(|e| n.err(format!("`depth` must be a whole number: {e}")))?;
             if depth < 1 {
                 return Err(n
                     .err("`depth` must be at least 1")
-                    .with_note("omit it for a full clone"));
+                    .with_note("omit it for a full clone")
+                    .into());
             }
             if reference.is_none() {
-                return Err(n.err("`depth` requires a `ref`").with_note(
-                    "no ref is the remote's default branch, and a shallow \
+                return Err(n
+                    .err("`depth` requires a `ref`")
+                    .with_note(
+                        "no ref is the remote's default branch, and a shallow \
                          checkout is of a tag or a commit",
-                ));
+                    )
+                    .into());
             }
             Some(depth)
         }
@@ -118,22 +99,19 @@ pub(crate) fn parse(
     };
 
     let mut previous_repos = Vec::new();
-    if let Some(list) = body.get("previous_repos") {
+    if let Some(list) = f.get("previous_repos") {
         for n in list.as_seq()? {
-            let Some(url) = render(n.as_str()?) else {
-                return Ok(None);
-            };
-            previous_repos.push(url.trim().to_string());
+            previous_repos.push(f.text(n)?.trim().to_string());
         }
     }
 
-    Ok(Some(Spec {
+    Ok(Spec {
         repo: repo.trim().to_string(),
-        dest: expanduser_in(ctx, dest.trim()),
+        dest: expanduser_in(f.ctx, dest.trim()),
         reference,
         depth,
         previous_repos,
-    }))
+    })
 }
 
 // ── asking the repository ─────────────────────────────────────────────────
@@ -247,15 +225,7 @@ fn short(sha: &str) -> &str {
 // ── the verdict ───────────────────────────────────────────────────────────
 
 impl Spec {
-    pub(crate) fn plan(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
-        self.reach(ctx, false)
-    }
-
-    pub(crate) fn apply(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
-        self.reach(ctx, true)
-    }
-
-    fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
+    pub(crate) fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
         if ctx.sudo && !ctx.root_available {
             return Ok(Effect::Unprobed);
         }

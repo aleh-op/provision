@@ -8,13 +8,10 @@
 //! The compare is a pure function over the text `defaults read` prints, which
 //! is what lets it be tested on a machine that has no `defaults` at all.
 
-use super::{Acted, Ctx, Effect};
-use crate::config::model::Step;
+use super::{Acted, Ctx, Effect, Fields, Parsed};
 use crate::error::Result;
 use crate::report::Failure;
-use crate::template::Engine;
 use crate::yaml::N;
-use minijinja::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Type {
@@ -70,42 +67,20 @@ pub(crate) struct Spec {
 
 // ── parsing ───────────────────────────────────────────────────────────────
 
-pub(crate) fn parse(
-    step: &Step<'_>,
-    engine: &Engine,
-    ctx: &Value,
-    raw: bool,
-) -> Result<Option<Spec>> {
-    let body = step.body;
-    let render = |src: &str| super::rendered(engine, ctx, raw, src);
+pub(crate) fn parse(f: &Fields<'_, '_>) -> Parsed<Spec> {
+    let domain = f.scalar(f.require("domain")?)?;
+    let key = f.scalar(f.require("key")?)?;
 
-    let field = |name: &str| -> Result<Option<String>> {
-        let Some(n) = body.get(name) else {
-            return Err(body.err(format!("`defaults` requires `{name}`")));
-        };
-        Ok(render(&n.as_scalar_string()?))
-    };
-    let (Some(domain), Some(key)) = (field("domain")?, field("key")?) else {
-        return Ok(None);
-    };
-
-    let Some(type_at) = body.get("type") else {
-        return Err(body.err("`defaults` requires `type`").with_note(
+    let type_at = f.require("type").map_err(|d| {
+        d.with_note(
             "`defaults` stores values by type: a `true` written as a string \
              is a different key from one written as a bool",
-        ));
-    };
-    let Some(type_name) = render(type_at.as_str()?) else {
-        return Ok(None);
-    };
-    let kind = Type::parse(&type_name, type_at)?;
+        )
+    })?;
+    let kind = Type::parse(&f.text(type_at)?, type_at)?;
 
-    let Some(value_at) = body.get("value") else {
-        return Err(body.err("`defaults` requires `value`"));
-    };
-    let Some(value) = render(&value_at.as_scalar_string()?) else {
-        return Ok(None);
-    };
+    let value_at = f.require("value")?;
+    let value = f.scalar(value_at)?;
     // A string is compared byte-for-byte (§6.10); the other types are read
     // as numbers or words, where surrounding whitespace is never meant.
     let text = if kind == Type::Str {
@@ -116,40 +91,36 @@ pub(crate) fn parse(
     let value = normalize(kind, text, value_at)?;
 
     // Not trimmed: an entry is a menu title or similar, matched exactly.
-    let entry = match body.get("entry") {
+    let entry = match f.get("entry") {
         Some(n) => {
-            let Some(e) = render(&n.as_scalar_string()?) else {
-                return Ok(None);
-            };
+            let e = f.scalar(n)?;
             if e.is_empty() {
-                return Err(n.err("`entry` is empty"));
+                return Err(n.err("`entry` is empty").into());
             }
             Some(e)
         }
         None => None,
     };
 
-    let current_host = match body.get("current_host") {
-        Some(n) => n.as_bool()?,
-        None => false,
-    };
+    let current_host = f.flag("current_host")?;
 
     // Spec §6.10: a root write lands in root's preferences, which is a
     // different user's settings and never what the step meant.
-    if step
-        .mods
-        .sudo
-        .is_some_and(|n| crate::config::model::mod_bool(n, engine, ctx).unwrap_or(false))
-    {
-        return Err(step
+    if f.sudo() {
+        return Err(f
+            .step
             .at
             .err("`defaults` must not run under `sudo`")
-            .with_note("a root write lands in /var/root's preferences, not yours"));
+            .with_note("a root write lands in /var/root's preferences, not yours")
+            .into());
     }
 
-    let macos = ctx.get_attr("os").is_ok_and(|v| v.to_string() == "darwin");
+    let macos = f
+        .ctx
+        .get_attr("os")
+        .is_ok_and(|v| v.to_string() == "darwin");
 
-    Ok(Some(Spec {
+    Ok(Spec {
         domain,
         key,
         kind,
@@ -157,7 +128,7 @@ pub(crate) fn parse(
         entry,
         current_host,
         macos,
-    }))
+    })
 }
 
 /// The value as `defaults write` should receive it, rejecting what the type
@@ -283,15 +254,7 @@ fn keypath(key: &str) -> String {
 // ── the verdict ───────────────────────────────────────────────────────────
 
 impl Spec {
-    pub(crate) fn plan(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
-        self.reach(ctx, false)
-    }
-
-    pub(crate) fn apply(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
-        self.reach(ctx, true)
-    }
-
-    fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
+    pub(crate) fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
         // Spec §6.10: the action does not skip itself. A plan that runs
         // `defaults` on Linux is a plan with a mistake in it, and saying so
         // at apply is more useful than a green line that did nothing.

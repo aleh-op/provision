@@ -7,12 +7,12 @@
 //! bolted on afterwards, because a `when` that reads a `register` needs the
 //! registering step to have actually run (D14).
 
-use crate::actions::Action;
+use crate::actions::{Action, Unparsed};
 use crate::config::load::{self, Component, Loader};
 use crate::config::model::{self, Step};
 use crate::error::{Diag, Diags, Result};
 use crate::exec::process::{How, Output};
-use crate::exec::runner::{Judge, Prepared, Runner};
+use crate::exec::runner::{Done, Judge, Prepared, Runner};
 use crate::output::Sink;
 use crate::report::{Event, Manifest, Status, Summary};
 use crate::scope::{Globals, Map, Scope};
@@ -507,7 +507,6 @@ impl Expander {
         // reads, and selecting work must not silently unset variables.
         if !step.is_structural() && !self.selection.selects(&tags) {
             let status = Status::Skipped(NOT_SELECTED.into());
-            self.bind_register(step, scope, None, &status);
             self.record(step, scope, depth, status);
             return;
         }
@@ -528,7 +527,6 @@ impl Expander {
         match self.condition(step, scope) {
             Cond::False => {
                 let status = Status::Skipped("when: false".into());
-                self.bind_register(step, scope, None, &status);
                 self.record(step, scope, depth, status);
                 // Go in anyway, shape only. The step is still reported
                 // skipped above — this adds checks, not work or output.
@@ -594,7 +592,6 @@ impl Expander {
                 // its own, and reporting a whole subtree as unprobed would
                 // hide far more than the honesty buys.
                 if self.mode.reports() && !step.is_structural() {
-                    self.bind_register(step, scope, None, &Status::WouldRunUnprobed);
                     self.record(step, scope, depth, Status::WouldRunUnprobed);
                     return;
                 }
@@ -1132,9 +1129,7 @@ impl Expander {
 
     // ── actions ───────────────────────────────────────────────────────────
 
-    /// Takes no tags: filtering already happened in `step`, and the two
-    /// reporting helpers below stopped reading them when `record` and `emit`
-    /// did.
+    /// Takes no tags: filtering already happened in `step`.
     fn do_action(&mut self, step: &Step<'static>, scope: &mut Scope, depth: usize) {
         let ctx = scope.ctx();
 
@@ -1358,7 +1353,8 @@ impl Expander {
             // never sees.
             if renderable
                 && !derived
-                && let Err(d) = Action::parse(&self.engine, step, &ctx, raw, defer_src)
+                && let Err(Unparsed::Bad(d)) =
+                    Action::parse(&self.engine, step, &ctx, raw, defer_src)
             {
                 self.diags.push(d);
             }
@@ -1371,7 +1367,6 @@ impl Expander {
         // A step rendered from placeholders is not probed: a gate rendered
         // from one answers for the wrong value (D14).
         if derived {
-            self.bind_register(step, scope, None, &Status::WouldRunUnprobed);
             self.record(step, scope, depth, Status::WouldRunUnprobed);
             return;
         }
@@ -1384,7 +1379,6 @@ impl Expander {
             None
         };
         let Some(prepared) = prepared else {
-            self.bind_register(step, scope, None, &Status::WouldRunUnprobed);
             self.record(step, scope, depth, Status::WouldRunUnprobed);
             return;
         };
@@ -1392,7 +1386,6 @@ impl Expander {
         let unprobed = matches!(self.mode, Mode::Plan { probe: false })
             || self.assert_awaits_register(step, scope);
         if unprobed {
-            self.bind_register(step, scope, None, &Status::WouldRunUnprobed);
             self.record(step, scope, depth, Status::WouldRunUnprobed);
             return;
         }
@@ -1438,8 +1431,6 @@ impl Expander {
             }
         };
 
-        self.bind_register(step, scope, done.out.as_ref(), &done.status);
-
         // Spec §8: apply stops at the first failure; plan never does. A plan
         // walk has not done the work, so an assert about work not yet done is
         // information, not a reason to hide every step after it.
@@ -1465,7 +1456,7 @@ impl Expander {
         {
             self.stopped = true;
         }
-        self.emit(step, scope, depth, done, elapsed);
+        self.finish(step, scope, depth, done, elapsed);
         // The other half of the rule in `check_clock`: a step killed by the
         // run's clock has to end the run on the clock's exit code, and the
         // failure it reported cannot say that by itself.
@@ -1484,11 +1475,9 @@ impl Expander {
         defer_src: bool,
     ) -> Option<Prepared> {
         let action = match Action::parse(&self.engine, step, ctx, raw, defer_src) {
-            Ok(Some(a)) => a,
-            // A field would not render. The sweep above already said so, with
-            // a position; saying it twice is one typo, two diagnostics.
-            Ok(None) => return None,
-            Err(d) => {
+            Ok(a) => a,
+            Err(Unparsed::Unresolved) => return None,
+            Err(Unparsed::Bad(d)) => {
                 self.diags.push(d);
                 return None;
             }
@@ -1968,90 +1957,42 @@ impl Expander {
     // ── helpers ───────────────────────────────────────────────────────────
 
     /// A step that reached a verdict without running: skipped, or unprobed.
-    ///
-    /// Takes no tags, unlike `emit`: a step that never ran has nothing to
-    /// report about them, and the parameter was being discarded on the first
-    /// line.
-    fn record(&mut self, step: &Step<'static>, scope: &Scope, depth: usize, status: Status) {
-        self.finish(
-            step,
-            scope,
-            depth,
-            status,
-            None,
-            None,
-            1,
-            1,
-            Duration::ZERO,
-            None,
-            None,
-        );
+    fn record(&mut self, step: &Step<'static>, scope: &mut Scope, depth: usize, status: Status) {
+        self.finish(step, scope, depth, Done::one(status), Duration::ZERO);
     }
 
-    /// A step the runner actually reached.
-    fn emit(
-        &mut self,
-        step: &Step<'static>,
-        scope: &Scope,
-        depth: usize,
-        done: crate::exec::runner::Done,
-        elapsed: Duration,
-    ) {
-        let (detail, note) = (done.detail.clone(), done.note.clone());
-        self.finish(
-            step,
-            scope,
-            depth,
-            done.status,
-            done.out.as_ref(),
-            done.rc,
-            done.attempt,
-            done.attempts,
-            elapsed,
-            detail,
-            note,
-        );
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one walk step: the step, its scope, its depth, its tags and the runner's answer"
-    )]
+    /// Bind the step's `register`, then report it.
     fn finish(
         &mut self,
         step: &Step<'static>,
-        scope: &Scope,
+        scope: &mut Scope,
         depth: usize,
-        status: Status,
-        out: Option<&Output>,
-        rc: Option<i32>,
-        attempt: u32,
-        attempts: u32,
+        done: Done,
         duration: Duration,
-        detail: Option<String>,
-        note: Option<String>,
     ) {
+        self.bind_register(step, scope, done.out.as_ref(), &done.status);
         if !self.mode.reports() {
             return;
         }
-        let name = self.step_name(step, scope, &status);
-        self.summary.count(&status);
+        let name = self.step_name(step, scope, &done.status);
+        self.summary.count(&done.status);
         self.index += 1;
+        let (stdout, stderr) = done.out.map(|o| (o.stdout, o.stderr)).unwrap_or_default();
         let ev = Event {
             index: self.index,
             name,
             file: step.at.file.to_path_buf(),
             line: step.at.line(),
             depth,
-            status,
+            status: done.status,
             duration,
-            attempt,
-            attempts,
-            stdout: out.map(|o| o.stdout.clone()).unwrap_or_default(),
-            stderr: out.map(|o| o.stderr.clone()).unwrap_or_default(),
-            rc,
-            detail,
-            note,
+            attempt: done.attempt,
+            attempts: done.attempts,
+            stdout,
+            stderr,
+            rc: done.rc,
+            detail: done.detail,
+            note: done.note,
             via: self.call_path.clone(),
         };
         self.sink.step(&ev);

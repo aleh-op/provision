@@ -12,12 +12,9 @@
 //! change as a text diff of the content, which on a tarball is noise, and it
 //! takes the bytes in memory.
 
-use super::{Acted, Ctx, Effect, file, place};
-use crate::config::model::Step;
-use crate::error::Result;
+use super::{Acted, Ctx, Effect, Fields, Parsed, file, place};
 use crate::report::Failure;
-use crate::template::{Engine, expanduser_in};
-use minijinja::Value;
+use crate::template::expanduser_in;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
@@ -35,74 +32,46 @@ pub(crate) struct Spec {
 
 // ── parsing ───────────────────────────────────────────────────────────────
 
-pub(crate) fn parse(
-    step: &Step<'_>,
-    engine: &Engine,
-    ctx: &Value,
-    raw: bool,
-) -> Result<Option<Spec>> {
-    let body = step.body;
-    let render = |src: &str| super::rendered(engine, ctx, raw, src);
+pub(crate) fn parse(f: &Fields<'_, '_>) -> Parsed<Spec> {
+    let url = f.required("url")?;
+    let dest = f.text(
+        f.require("dest")
+            .map_err(|d| d.with_note("the path the file ends up at, not a directory"))?,
+    )?;
 
-    let Some(url_at) = body.get("url") else {
-        return Err(body.err("`download` requires `url`"));
-    };
-    let Some(url) = render(url_at.as_str()?) else {
-        return Ok(None);
-    };
-    let Some(dest_at) = body.get("dest") else {
-        return Err(body
-            .err("`download` requires `dest`")
-            .with_note("the path the file ends up at, not a directory"));
-    };
-    let Some(dest) = render(dest_at.as_str()?) else {
-        return Ok(None);
-    };
-
-    let sha256 = match body.get("sha256") {
+    let sha256 = match f.get("sha256") {
         Some(n) => {
-            let Some(text) = render(&n.as_scalar_string()?) else {
-                return Ok(None);
-            };
+            let text = f.scalar(n)?;
             let text = text.trim().to_ascii_lowercase();
             // A truncated or mistyped digest would fail every fetch with a
             // mismatch, which reads as a bad download rather than a bad plan.
             if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(n
                     .err("`sha256` is not a sha256 digest")
-                    .with_note("64 hex characters"));
+                    .with_note("64 hex characters")
+                    .into());
             }
             Some(text)
         }
         None => None,
     };
 
-    let Some(meta) = file::parse_metadata(step, engine, ctx, raw)? else {
-        return Ok(None);
-    };
+    let meta = file::parse_metadata(f)?;
 
-    Ok(Some(Spec {
+    Ok(Spec {
         url: url.trim().to_string(),
-        dest: expanduser_in(ctx, dest.trim()),
+        dest: expanduser_in(f.ctx, dest.trim()),
         sha256,
         mode: meta.mode,
         owner: meta.owner,
         group: meta.group,
-    }))
+    })
 }
 
 // ── the verdict ───────────────────────────────────────────────────────────
 
 impl Spec {
-    pub(crate) fn plan(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
-        self.reach(ctx, false)
-    }
-
-    pub(crate) fn apply(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
-        self.reach(ctx, true)
-    }
-
-    fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
+    pub(crate) fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
         if ctx.sudo && !ctx.root_available {
             return Ok(Effect::Unprobed);
         }
