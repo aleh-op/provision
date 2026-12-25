@@ -799,7 +799,8 @@ depends on whether the reader believes it is YAML 1.1 (octal, 420) or YAML
 error that says to quote it rather than guessing which dialect was intended.
 
 - `owner` and `group` are independent; either may be set alone. Both require
-  `sudo: true` and are a validation error without it.
+  `sudo: true` and are a validation error without it. Both are strings: a
+  numeric id is quoted, `owner: "501"`, and a bare number is a validation error.
 
 **Reading state obeys `sudo` too.** With `sudo: true` every probe of the
 target — its bytes, its mode, its owner — runs as root, because a target the
@@ -1090,6 +1091,7 @@ assert:
 
 - Exactly one of `command` and `expr`. Both is a validation error positioned
   on whichever key is written second.
+- `command` and `msg` are strings; any other type is a validation error.
 - Always reports `ok` or `failed`. Plan runs asserts unless `--plan-no-probe`.
 - `command` runs like a `shell` script, with the step's `env`, `cwd` and
   `sudo` (§4): a readiness check reaches the same service the step around it

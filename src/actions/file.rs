@@ -160,11 +160,14 @@ pub(crate) fn parse_metadata(
         }
     }
 
-    let field = |k: &str| body.get(k).and_then(|n| n.as_str().ok()).and_then(render);
+    let field = |k: &str| -> Result<Option<String>> {
+        let src = body.get(k).map(|n| n.as_str()).transpose()?;
+        Ok(src.and_then(render))
+    };
     Ok(Some(Metadata {
         mode,
-        owner: field("owner"),
-        group: field("group"),
+        owner: field("owner")?,
+        group: field("group")?,
     }))
 }
 
