@@ -304,9 +304,7 @@ impl Action {
             }
 
             "assert" => {
-                let field = |k: &str| -> Option<String> {
-                    body.get(k).and_then(|n| n.as_str().ok()).and_then(render)
-                };
+                let text = |k: &str| body.get(k).map(|n| n.as_str()).transpose();
                 // The second of the two in document order, whichever it is.
                 let mut forms = body
                     .keys()?
@@ -319,7 +317,7 @@ impl Action {
                             "command runs a shell command; expr is evaluated, nothing runs",
                         ));
                 }
-                let command = field("command");
+                let command = text("command")?.and_then(render);
                 // An `expr` is an expression, not a template: it is evaluated
                 // against the scope at run time, not rendered into text first.
                 let expr = body
@@ -334,7 +332,7 @@ impl Action {
                 Action::Assert {
                     command,
                     expr,
-                    msg: field("msg"),
+                    msg: text("msg")?.and_then(render),
                 }
             }
 

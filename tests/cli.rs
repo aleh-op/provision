@@ -1746,6 +1746,38 @@ fn validate_step(dir: &Path, step: &str) -> (i32, String) {
     )
 }
 
+#[test]
+fn a_string_field_given_another_type_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut steps = vec![
+        "    assert: {command: 42}\n",
+        "    assert: {expr: \"true\", msg: 42}\n",
+    ];
+    // `owner` and `group` need `sudo`, which Windows rejects first.
+    if cfg!(unix) {
+        steps.push("    file: {path: /tmp/f, content: x, owner: 501}\n    sudo: true\n");
+        steps.push("    file: {path: /tmp/f, content: x, group: 20}\n    sudo: true\n");
+    }
+    for step in steps {
+        let (code, out) = validate_step(dir.path(), step);
+        assert_eq!(code, EXIT_VALIDATION, "{step}{out}");
+        assert!(
+            out.contains("expected a string, found an integer"),
+            "{step}{out}"
+        );
+        assert_positioned(&out);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_quoted_numeric_owner_is_valid() {
+    let dir = tempfile::tempdir().unwrap();
+    let step = "    file: {path: /tmp/f, content: x, owner: \"501\"}\n    sudo: true\n";
+    let (code, out) = validate_step(dir.path(), step);
+    assert_eq!(code, 0, "{out}");
+}
+
 // Spec §3.2 lists four field families provision reads as paths itself, and
 // two of them had no test: `dest` on all three of `template`, `download` and
 // `git`, and `cwd` on any step. The check is one function over a table
