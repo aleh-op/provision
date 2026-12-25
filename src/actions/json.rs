@@ -203,15 +203,7 @@ fn render_json(doc: &serde_json::Map<String, J>) -> String {
 // ── probe and apply ───────────────────────────────────────────────────────
 
 impl Spec {
-    pub(crate) fn plan(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
-        self.reach(ctx, false)
-    }
-
-    pub(crate) fn apply(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
-        self.reach(ctx, true)
-    }
-
-    fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
+    pub(crate) fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
         // `file`'s rule (§6.3): a target this run cannot read is a verdict
         // plan does not have, not a failure.
         if ctx.sudo && !ctx.root_available {
@@ -263,11 +255,7 @@ impl Spec {
             .meta
             .clone()
             .into_file(self.path.clone(), content, None);
-        let effect = if act {
-            as_file.apply(ctx)?
-        } else {
-            as_file.plan(ctx)?
-        };
+        let effect = as_file.reach(ctx, act)?;
 
         // `file` would report its own unified text diff, which would show the
         // reordering of a first write as though it were a change in what the

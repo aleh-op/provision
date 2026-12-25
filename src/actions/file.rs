@@ -473,18 +473,10 @@ fn kind_of(m: &std::fs::Metadata) -> Kind {
 // ── probe and apply ───────────────────────────────────────────────────────
 
 impl Spec {
-    /// Probe only. Touches nothing.
-    pub(crate) fn plan(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
-        self.reach(ctx, false)
-    }
-
-    pub(crate) fn apply(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
-        self.reach(ctx, true)
-    }
-
-    /// One body for both, because a plan that does not compute exactly what
+    /// `act` is false under `plan`, which touches nothing. One body for
+    /// both, because a plan that does not compute exactly what
     /// apply would do is a plan that can disagree with it.
-    fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
+    pub(crate) fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
         if ctx.sudo && !ctx.root_available {
             return Ok(Effect::Unprobed);
         }

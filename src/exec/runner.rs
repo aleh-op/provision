@@ -427,48 +427,14 @@ impl Runner {
         };
         let plain = |r: Acted<Effect>| r.map(|e| (e, None));
         let reached = match &p.action {
-            Action::File(spec) => plain(if act {
-                spec.apply(&ctx)
-            } else {
-                spec.plan(&ctx)
-            }),
-            Action::Json(spec) => plain(if act {
-                spec.apply(&ctx)
-            } else {
-                spec.plan(&ctx)
-            }),
-            Action::Service(spec) => plain(if act {
-                spec.apply(&ctx)
-            } else {
-                spec.plan(&ctx)
-            }),
-            Action::Defaults(spec) => plain(if act {
-                spec.apply(&ctx)
-            } else {
-                spec.plan(&ctx)
-            }),
-            Action::Download(spec) => plain(if act {
-                spec.apply(&ctx)
-            } else {
-                spec.plan(&ctx)
-            }),
-            Action::Git(spec) => plain(if act {
-                spec.apply(&ctx)
-            } else {
-                spec.plan(&ctx)
-            }),
-            Action::Pkg(spec) => plain(if act {
-                spec.apply(&ctx)
-            } else {
-                spec.plan(&ctx)
-            }),
-            Action::Template(spec) => {
-                if act {
-                    spec.apply(&ctx)
-                } else {
-                    spec.plan(&ctx)
-                }
-            }
+            Action::File(spec) => plain(spec.reach(&ctx, act)),
+            Action::Json(spec) => plain(spec.reach(&ctx, act)),
+            Action::Service(spec) => plain(spec.reach(&ctx, act)),
+            Action::Defaults(spec) => plain(spec.reach(&ctx, act)),
+            Action::Download(spec) => plain(spec.reach(&ctx, act)),
+            Action::Git(spec) => plain(spec.reach(&ctx, act)),
+            Action::Pkg(spec) => plain(spec.reach(&ctx, act)),
+            Action::Template(spec) => spec.reach(&ctx, act),
             // Named rather than `_`, because the invariant this arm asserts
             // is only half enforced otherwise. `is_typed` reads the ACTIONS
             // table, so a new typed action is one row — and that row would

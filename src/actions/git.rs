@@ -225,15 +225,7 @@ fn short(sha: &str) -> &str {
 // ── the verdict ───────────────────────────────────────────────────────────
 
 impl Spec {
-    pub(crate) fn plan(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
-        self.reach(ctx, false)
-    }
-
-    pub(crate) fn apply(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
-        self.reach(ctx, true)
-    }
-
-    fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
+    pub(crate) fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
         if ctx.sudo && !ctx.root_available {
             return Ok(Effect::Unprobed);
         }

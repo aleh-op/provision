@@ -535,15 +535,7 @@ pub(crate) fn parse(f: &Fields<'_, '_>) -> Parsed<Spec> {
 // ── the verdict, which asks the row and never switches on it ─────────────
 
 impl Spec {
-    pub(crate) fn plan(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
-        self.reach(ctx, false)
-    }
-
-    pub(crate) fn apply(&self, ctx: &Ctx<'_>) -> Acted<Effect> {
-        self.reach(ctx, true)
-    }
-
-    fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
+    pub(crate) fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Acted<Effect> {
         let m = self.manager;
         if which::which(m.bin).is_err() {
             return Err(Failure::new(format!("`{}` is not on PATH", m.bin)));

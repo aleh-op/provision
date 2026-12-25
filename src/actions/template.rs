@@ -131,17 +131,9 @@ fn strip_j2(rel: &Path) -> PathBuf {
 // ── probe and apply ───────────────────────────────────────────────────────
 
 impl Spec {
-    pub(crate) fn plan(&self, ctx: &Ctx<'_>) -> Acted<(Effect, Option<String>)> {
-        self.reach(ctx, false)
-    }
-
-    pub(crate) fn apply(&self, ctx: &Ctx<'_>) -> Acted<(Effect, Option<String>)> {
-        self.reach(ctx, true)
-    }
-
     /// One line for the whole step, and one diff per changed file underneath,
     /// each headed by its path relative to `src` (spec §6.4).
-    fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Acted<(Effect, Option<String>)> {
+    pub(crate) fn reach(&self, ctx: &Ctx<'_>, act: bool) -> Acted<(Effect, Option<String>)> {
         if let Some(bad) = self.dest_is_a_file() {
             return Err(Failure::new(format!(
                 "{bad} exists and is a regular file, not a directory"
@@ -151,11 +143,7 @@ impl Spec {
         let mut changed = 0usize;
         let mut diffs = Vec::new();
         for spec in &self.outputs {
-            match if act {
-                spec.apply(ctx)?
-            } else {
-                spec.plan(ctx)?
-            } {
+            match spec.reach(ctx, act)? {
                 Effect::Ok => {}
                 Effect::Changed(detail) => {
                     changed += 1;
