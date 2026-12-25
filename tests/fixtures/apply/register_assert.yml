@@ -1,0 +1,30 @@
+---
+# Spec §6.7 / D14 (#152): plan cannot judge an assert that reads a register.
+# Each step's name says its expected plan verdict.
+- name: would_run registers a result
+  shell: echo x
+  changed_when: false
+  register: r
+
+- name: would_run_unprobed expr
+  assert: {expr: "r.stdout | trim == 'x'"}
+
+- name: would_run_unprobed failed_when
+  assert: {command: "true"}
+  failed_when: r.stdout | trim != 'x'
+
+- name: would_run_unprobed changed_when
+  assert: {command: "true"}
+  changed_when: r.stdout | trim != 'x'
+
+- vars:
+    out: "{{ r.stdout | trim }}"
+
+- name: would_run_unprobed derived
+  assert: {expr: "out == 'x'"}
+
+- name: ok settled before the register
+  assert: {expr: "true or r.changed"}
+
+- name: ok without a register
+  assert: {expr: "1 == 1"}
