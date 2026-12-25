@@ -6,12 +6,8 @@
 //! later is one row, not a module — which is also why the row carries a
 //! parser function rather than the rest of the file carrying a `match`.
 
-use super::{Acted, Ctx, Effect};
-use crate::config::model::Step;
-use crate::error::Result;
+use super::{Acted, Ctx, Effect, Fields, Parsed};
 use crate::report::Failure;
-use crate::template::Engine;
-use minijinja::Value;
 use minijinja::value::ValueKind;
 use std::collections::BTreeMap;
 
@@ -309,7 +305,7 @@ impl Floor {
     /// Spec §6.5: `>=` and nothing else. An exact pin is not a floor and
     /// would need the manager's own syntax; `<=` is not something a plan can
     /// act on.
-    fn parse(src: &str) -> std::result::Result<Floor, String> {
+    fn parse(src: &str) -> Result<Floor, String> {
         let Some(rest) = src.trim().strip_prefix(">=") else {
             return Err(format!("`{src}` is not a version floor"));
         };
@@ -373,63 +369,46 @@ fn numeric_parts(v: &str) -> Vec<u64> {
         .collect()
 }
 
-pub(crate) fn parse(
-    step: &Step<'_>,
-    engine: &Engine,
-    ctx: &Value,
-    raw: bool,
-) -> Result<Option<Spec>> {
-    let body = step.body;
-    let render = |src: &str| super::rendered(engine, ctx, raw, src);
+pub(crate) fn parse(f: &Fields<'_, '_>) -> Parsed<Spec> {
+    let body = f.step.body;
 
-    let names = match (body.get("name"), body.get("names")) {
+    let names = match (f.get("name"), f.get("names")) {
         (Some(_), Some(n)) => {
-            return Err(n.err("`name` and `names` are mutually exclusive"));
+            return Err(n.err("`name` and `names` are mutually exclusive").into());
         }
-        (Some(n), None) => {
-            let Some(one) = render(n.as_str()?) else {
-                return Ok(None);
-            };
-            vec![one]
-        }
+        (Some(n), None) => vec![f.text(n)?],
         (None, Some(n)) => {
-            let Ok(value) = engine.render_node(n, ctx) else {
-                return Ok(None);
-            };
+            let value = f.value(n)?;
             // A string answers `try_iter` by yielding its characters — the
             // same rule `{% for c in "abc" %}` follows — so asking only
             // whether it iterates would take `names: git` for three packages
             // called `g`, `i` and `t`. A list has to actually be a list.
             if value.kind() != ValueKind::Seq {
-                return Err(n.err("`names` is a list of package names"));
+                return Err(n.err("`names` is a list of package names").into());
             }
             match value.try_iter() {
                 Ok(it) => it.map(|v| v.to_string()).collect(),
-                Err(_) => return Err(n.err("`names` is a list of package names")),
+                Err(_) => return Err(n.err("`names` is a list of package names").into()),
             }
         }
-        (None, None) => return Err(body.err("`pkg` requires `name` or `names`")),
+        (None, None) => return Err(body.err("`pkg` requires `name` or `names`").into()),
     };
     if names.is_empty() {
-        return Err(body.err("`pkg` names no packages"));
+        return Err(body.err("`pkg` names no packages").into());
     }
 
-    let state = match body.get("state") {
-        Some(n) => {
-            let Some(text) = render(n.as_str()?) else {
-                return Ok(None);
-            };
-            match text.as_str() {
-                "present" => State::Present,
-                "absent" => State::Absent,
-                "latest" => State::Latest,
-                other => {
-                    return Err(n
-                        .err(format!("unknown package state `{other}`"))
-                        .with_note("one of: present, absent, latest"));
-                }
+    let state = match f.get("state") {
+        Some(n) => match f.text(n)?.as_str() {
+            "present" => State::Present,
+            "absent" => State::Absent,
+            "latest" => State::Latest,
+            other => {
+                return Err(n
+                    .err(format!("unknown package state `{other}`"))
+                    .with_note("one of: present, absent, latest")
+                    .into());
             }
-        }
+        },
         None => State::Present,
     };
 
@@ -437,54 +416,35 @@ pub(crate) fn parse(
     // `cask: "true"` quietly installed the formula instead of the cask and
     // `update_cache: "yes"` quietly skipped the refresh. `service` and
     // `defaults` already refuse the same input.
-    let cask = match body.get("cask") {
-        Some(n) => n.as_bool()?,
-        None => false,
-    };
-    let adopt = match body.get("adopt") {
-        Some(n) => n.as_bool()?,
-        None => false,
-    };
+    let cask = f.flag("cask")?;
+    let adopt = f.flag("adopt")?;
     // Spec §6.5. Parsed here so the form is a validation error at the step's
     // own line, not a surprise at apply.
-    let floor = match body.get("version") {
-        Some(n) => {
-            let Some(text) = render(n.as_str()?) else {
-                return Ok(None);
-            };
-            Some(Floor::parse(&text).map_err(|e| {
-                n.err(e)
-                    .with_note("a floor is `>=` and a version, like `>=24` or `>=1.21.0`")
-            })?)
-        }
+    let floor = match f.get("version") {
+        Some(n) => Some(Floor::parse(&f.text(n)?).map_err(|e| {
+            n.err(e)
+                .with_note("a floor is `>=` and a version, like `>=24` or `>=1.21.0`")
+        })?),
         None => None,
     };
 
-    let update_cache = match body.get("update_cache") {
-        Some(n) => n.as_bool()?,
-        None => false,
-    };
-    let sudo = step
-        .mods
-        .sudo
-        .is_some_and(|n| crate::config::model::mod_bool(n, engine, ctx).unwrap_or(false));
+    let update_cache = f.flag("update_cache")?;
 
     // Spec §6.5: whether the step's backend is a fact about the *plan* or
     // about whichever host happens to be reading it. Written down, it is the
     // plan's and every host agrees. Resolved from PATH, it is this host's,
     // and a Linux plan validated from a Mac was told its `sudo: true` apt
     // steps must not run as root — because `brew` was what this machine had.
-    let manager_named = body.get("manager").is_some();
-    let manager = match body.get("manager") {
+    let manager_named = f.get("manager").is_some();
+    let manager = match f.get("manager") {
         Some(n) => {
-            let Some(text) = render(n.as_str()?) else {
-                return Ok(None);
-            };
+            let text = f.text(n)?;
             let Some(m) = find(&text) else {
                 let known: Vec<&str> = MANAGERS.iter().map(|m| m.name).collect();
                 return Err(n
                     .err(format!("unknown package manager `{text}`"))
-                    .with_note(format!("one of: {}", known.join(", "))));
+                    .with_note(format!("one of: {}", known.join(", ")))
+                    .into());
             };
             m
         }
@@ -498,7 +458,8 @@ pub(crate) fn parse(
             None => {
                 return Err(body
                     .err("no package manager found")
-                    .with_note("looked for: pacman, apt-get, brew, winget"));
+                    .with_note("looked for: pacman, apt-get, brew, winget")
+                    .into());
             }
         },
     };
@@ -510,38 +471,43 @@ pub(crate) fn parse(
     // refuses root — so plan and apply still say it, in the one place it is
     // true.
     if manager_named {
-        if manager.rejects_root && sudo {
-            return Err(step
+        if manager.rejects_root && f.sudo() {
+            return Err(f
+                .step
                 .at
                 .err(format!("`{}` must not run as root", manager.name))
-                .with_note(format!("{} refuses to be run under sudo", manager.name)));
+                .with_note(format!("{} refuses to be run under sudo", manager.name))
+                .into());
         }
         if cask && manager.cask_flag.is_none() {
             return Err(body
                 .err(format!("`cask` does not apply to `{}`", manager.name))
-                .with_note("casks are a brew concept"));
+                .with_note("casks are a brew concept")
+                .into());
         }
     }
     // Spec §6.5: `adopt` rides on the brew cask install call and nothing
     // else. Accepting it where it cannot be passed would leave a plan line
     // that reads like it does something and does not.
     if adopt {
-        if let Some(n) = body.get("adopt").filter(|_| !cask) {
+        if let Some(n) = f.get("adopt").filter(|_| !cask) {
             return Err(n
                 .err("`adopt` requires `cask: true`")
-                .with_note("--adopt is a brew cask install option"));
+                .with_note("--adopt is a brew cask install option")
+                .into());
         }
-        if let Some(n) = body.get("adopt").filter(|_| state == State::Absent) {
+        if let Some(n) = f.get("adopt").filter(|_| state == State::Absent) {
             return Err(n
                 .err("`adopt` does not apply to `state: absent`")
-                .with_note("--adopt rides on the install call; a removal installs nothing"));
+                .with_note("--adopt rides on the install call; a removal installs nothing")
+                .into());
         }
     }
 
     // Spec §6.5: a floor belongs to `present` and nowhere else. `absent` has
     // no version; `latest` already takes the newest the manager offers, so a
     // floor on top either restates it or contradicts it.
-    if let Some(n) = body.get("version").filter(|_| state != State::Present) {
+    if let Some(n) = f.get("version").filter(|_| state != State::Present) {
         let (word, why) = match state {
             State::Absent => ("absent", "a package that is not there has no version"),
             _ => (
@@ -551,10 +517,11 @@ pub(crate) fn parse(
         };
         return Err(n
             .err(format!("`version` does not apply to `state: {word}`"))
-            .with_note(why));
+            .with_note(why)
+            .into());
     }
 
-    Ok(Some(Spec {
+    Ok(Spec {
         names,
         state,
         manager,
@@ -562,7 +529,7 @@ pub(crate) fn parse(
         adopt,
         update_cache,
         floor,
-    }))
+    })
 }
 
 // ── the verdict, which asks the row and never switches on it ─────────────

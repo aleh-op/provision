@@ -6,13 +6,11 @@
 //! one step. Directory mode is the only iteration in the language, and it is
 //! not a loop — no `item`, no per-file scope, no user-supplied collection.
 
-use super::{Acted, Ctx, Effect, file};
-use crate::config::model::Step;
+use super::{Acted, Ctx, Effect, Fields, Parsed, Unparsed, file};
 use crate::error::Result;
 use crate::report::Failure;
-use crate::template::{Engine, expanduser, expanduser_in};
+use crate::template::{expanduser, expanduser_in};
 use crate::yaml::N;
-use minijinja::Value;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,35 +23,15 @@ pub(crate) struct Spec {
     tree: bool,
 }
 
-pub(crate) fn parse(
-    step: &Step<'_>,
-    engine: &Engine,
-    ctx: &Value,
-    raw: bool,
-) -> Result<Option<Spec>> {
-    let body = step.body;
-    let render = |src: &str| super::rendered(engine, ctx, raw, src);
-
-    let Some(src_at) = body.get("src") else {
-        return Err(body.err("`template` requires `src`"));
-    };
-    let Some(dest_at) = body.get("dest") else {
-        return Err(body.err("`template` requires `dest`"));
-    };
-    let Some(src_rel) = render(src_at.as_str()?) else {
-        return Ok(None);
-    };
-    let Some(dest) = render(dest_at.as_str()?) else {
-        return Ok(None);
-    };
-    let dest = expanduser_in(ctx, &dest);
-    let src = crate::config::load::resolve(src_at.file, &expanduser(&src_rel));
+pub(crate) fn parse(f: &Fields<'_, '_>) -> Parsed<Spec> {
+    let (src_at, dest_at) = (f.require("src")?, f.require("dest")?);
+    let src = crate::config::load::resolve(src_at.file, &expanduser(&f.text(src_at)?));
+    let dest = expanduser_in(f.ctx, &f.text(dest_at)?);
 
     // `mode`, `owner` and `group` mean what they do on `file` (§6.4), so they
     // are parsed by the same rules — including that an unquoted mode is an
     // error rather than a guess between YAML dialects.
-    let meta = file::parse_metadata(step, engine, ctx, raw)?;
-    let Some(meta) = meta else { return Ok(None) };
+    let meta = file::parse_metadata(f)?;
 
     let tree = src.is_dir();
     let mut outputs = Vec::new();
@@ -65,9 +43,7 @@ pub(crate) fn parse(
             // nothing called `top.conf.j2` is ever written.
             let rel = strip_j2(&rel);
             let out = Path::new(&dest).join(&rel);
-            let Some(content) = render_file(&entry, engine, ctx) else {
-                return Ok(None);
-            };
+            let content = render_file(&entry, f)?;
             // D29: this label heads the output's diff, so it is a path
             // provision *prints* — `/` on every platform, where a bare
             // `display()` would spell `sub\x.conf` on Windows and fork the
@@ -79,17 +55,15 @@ pub(crate) fn parse(
             );
         }
     } else {
-        let Some(content) = render_file(&src, engine, ctx) else {
-            return Ok(None);
-        };
+        let content = render_file(&src, f)?;
         outputs.push(meta.into_file(dest.clone(), content, None));
     }
 
-    Ok(Some(Spec {
+    Ok(Spec {
         outputs,
         dest,
         tree,
-    }))
+    })
 }
 
 /// Walk the source tree in sorted order, depth first.
@@ -132,11 +106,17 @@ fn walk(root: &Path, at: N<'_>) -> Result<Vec<PathBuf>> {
 ///
 /// Spec §6.4: a file that is not valid UTF-8 is placed byte for byte. The
 /// validate walk already steps over these; apply still has to put them there.
-fn render_file(path: &Path, engine: &Engine, ctx: &Value) -> Option<Vec<u8>> {
-    let bytes = std::fs::read(path).ok()?;
+fn render_file(path: &Path, f: &Fields<'_, '_>) -> Parsed<Vec<u8>> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Err(Unparsed::Unresolved);
+    };
     match String::from_utf8(bytes) {
-        Ok(text) => engine.render(&text, ctx).ok().map(String::into_bytes),
-        Err(e) => Some(e.into_bytes()),
+        // Not `f.render`: `raw` is about the step's body, not this file.
+        Ok(text) => match f.engine.render(&text, f.ctx) {
+            Ok(out) => Ok(out.into_bytes()),
+            Err(_) => Err(Unparsed::Unresolved),
+        },
+        Err(e) => Ok(e.into_bytes()),
     }
 }
 

@@ -6,12 +6,9 @@
 //! `systemctl` or `launchctl`. A later init system is one more variant and
 //! four more argv lines, not a module.
 
-use super::{Acted, Ctx, Effect};
-use crate::config::model::Step;
+use super::{Acted, Ctx, Effect, Fields, Parsed};
 use crate::error::Result;
-use crate::template::Engine;
 use crate::yaml::N;
-use minijinja::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Backend {
@@ -59,72 +56,46 @@ pub(crate) struct Spec {
 
 // ── parsing ───────────────────────────────────────────────────────────────
 
-pub(crate) fn parse(
-    step: &Step<'_>,
-    engine: &Engine,
-    ctx: &Value,
-    raw: bool,
-) -> Result<Option<Spec>> {
-    let body = step.body;
-    let render = |src: &str| super::rendered(engine, ctx, raw, src);
+pub(crate) fn parse(f: &Fields<'_, '_>) -> Parsed<Spec> {
+    let body = f.step.body;
+    let name = f.required("name")?;
 
-    let Some(name_at) = body.get("name") else {
-        return Err(body.err("`service` requires `name`"));
-    };
-    let Some(name) = render(name_at.as_str()?) else {
-        return Ok(None);
-    };
-
-    let state = match body.get("state") {
-        Some(n) => {
-            let Some(text) = render(n.as_str()?) else {
-                return Ok(None);
-            };
-            Some(Want::parse(&text, n)?)
-        }
+    let state = match f.get("state") {
+        Some(n) => Some(Want::parse(&f.text(n)?, n)?),
         None => None,
     };
-    let enabled = match body.get("enabled") {
-        Some(n) => Some(n.as_bool()?),
-        None => None,
-    };
+    let enabled = f.get("enabled").map(|n| n.as_bool()).transpose()?;
 
-    let scope_at = body.get("scope");
-    let user = match scope_at {
-        Some(n) => {
-            let Some(text) = render(n.as_str()?) else {
-                return Ok(None);
-            };
-            match text.as_str() {
-                "system" => false,
-                "user" => true,
-                other => {
-                    return Err(n
-                        .err(format!("unknown scope `{other}`"))
-                        .with_note("one of: system, user"));
-                }
+    let user = match f.get("scope") {
+        Some(n) => match f.text(n)?.as_str() {
+            "system" => false,
+            "user" => true,
+            other => {
+                return Err(n
+                    .err(format!("unknown scope `{other}`"))
+                    .with_note("one of: system, user")
+                    .into());
             }
-        }
+        },
         None => false,
     };
 
     // Spec §6.6: a user-scope unit belongs to the invoking user's manager.
     // `sudo` would talk to root's, which is a different manager entirely, so
     // the two together mean opposite things.
-    let sudo = step
-        .mods
-        .sudo
-        .is_some_and(|n| crate::config::model::mod_bool(n, engine, ctx).unwrap_or(false));
-    if user && sudo {
-        return Err(step
+    if user && f.sudo() {
+        return Err(f
+            .step
             .at
             .err("`scope: user` and `sudo: true` mean opposite things")
-            .with_note("a user unit belongs to the invoking user's manager, not root's"));
+            .with_note("a user unit belongs to the invoking user's manager, not root's")
+            .into());
     }
 
     // The backend follows the machine, so the error names the fact that
     // decided it rather than a guess about the plan.
-    let os = ctx
+    let os = f
+        .ctx
         .get_attr("os")
         .ok()
         .map(|v| v.to_string())
@@ -135,27 +106,30 @@ pub(crate) fn parse(
         "windows" => {
             return Err(body
                 .err("`service` is not supported on Windows")
-                .with_note("use `shell` with the powershell interpreter"));
+                .with_note("use `shell` with the powershell interpreter")
+                .into());
         }
         other => {
             return Err(body
                 .err(format!("`service` has no backend for os `{other}`"))
-                .with_note("systemd on linux, launchd on darwin — the `os` fact decides"));
+                .with_note("systemd on linux, launchd on darwin — the `os` fact decides")
+                .into());
         }
     };
 
     if state.is_none() && enabled.is_none() {
         return Err(body
             .err("`service` needs `state` or `enabled`")
-            .with_note("otherwise the step declares nothing"));
+            .with_note("otherwise the step declares nothing")
+            .into());
     }
 
-    Ok(Some(Spec {
+    Ok(Spec {
         name,
         state,
         enabled,
         backend,
-    }))
+    })
 }
 
 // ── the four operations ───────────────────────────────────────────────────

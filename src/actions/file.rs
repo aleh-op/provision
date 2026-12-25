@@ -8,13 +8,11 @@
 //! sudo it must not, because being unable to create a file next to the
 //! destination is the whole reason the step said sudo.
 
-use super::{Acted, Ctx, Effect, place};
-use crate::config::model::Step;
+use super::{Acted, Ctx, Effect, Fields, Parsed, Unparsed, place};
 use crate::error::Result;
 use crate::report::Failure;
-use crate::template::{Engine, expanduser, expanduser_in};
+use crate::template::{expanduser, expanduser_in};
 use crate::yaml::N;
-use minijinja::Value;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,100 +116,63 @@ impl Metadata {
 }
 
 /// Parse `mode`, `owner` and `group` from any action body that takes them.
-pub(crate) fn parse_metadata(
-    step: &Step<'_>,
-    engine: &Engine,
-    ctx: &Value,
-    raw: bool,
-) -> Result<Option<Metadata>> {
-    let body = step.body;
-    let render = |src: &str| super::rendered(engine, ctx, raw, src);
-
-    let mode = match body.get("mode") {
+pub(crate) fn parse_metadata(f: &Fields<'_, '_>) -> Parsed<Metadata> {
+    let mode = match f.get("mode") {
         Some(n) => {
             // `mode: 0644` unquoted is a number, and which number depends on
             // whether the reader thinks it is YAML 1.1 (octal 420) or 1.2
             // (decimal 644). Neither is what was meant, so the error says to
             // quote it rather than picking one.
             let Ok(raw_text) = n.as_str() else {
-                return Err(n.err("`mode` must be a quoted string").with_note(
-                    "octal, quoted so YAML keeps the leading zero \
+                return Err(n
+                    .err("`mode` must be a quoted string")
+                    .with_note(
+                        "octal, quoted so YAML keeps the leading zero \
                      and does not read it as a number: \"0644\"",
-                ));
+                    )
+                    .into());
             };
-            let Some(text) = render(raw_text) else {
-                return Ok(None);
-            };
-            Some(parse_mode(&text, n)?)
+            Some(parse_mode(&f.render(raw_text)?, n)?)
         }
         None => None,
     };
 
     // Spec §6.3: owner and group are independent, and both need sudo.
-    let sudo = step
-        .mods
-        .sudo
-        .is_some_and(|n| crate::config::model::mod_bool(n, engine, ctx).unwrap_or(false));
-    for (name, node) in [("owner", body.get("owner")), ("group", body.get("group"))] {
-        if let Some(n) = node.filter(|_| !sudo) {
+    let sudo = f.sudo();
+    for name in ["owner", "group"] {
+        if let Some(n) = f.get(name).filter(|_| !sudo) {
             return Err(n
                 .err(format!("`{name}` requires `sudo: true`"))
-                .with_note("only root may change a file's owner or group"));
+                .with_note("only root may change a file's owner or group")
+                .into());
         }
     }
 
-    let field = |k: &str| -> Result<Option<String>> {
-        let src = body.get(k).map(|n| n.as_str()).transpose()?;
-        Ok(src.and_then(render))
-    };
-    Ok(Some(Metadata {
+    Ok(Metadata {
         mode,
-        owner: field("owner")?,
-        group: field("group")?,
-    }))
+        owner: f.optional("owner")?,
+        group: f.optional("group")?,
+    })
 }
 
 // ── parsing ───────────────────────────────────────────────────────────────
 
-pub(crate) fn parse(
-    step: &Step<'_>,
-    engine: &Engine,
-    ctx: &Value,
-    raw: bool,
-    defer_src: bool,
-) -> Result<Option<Spec>> {
-    let body = step.body;
-    let render = |src: &str| super::rendered(engine, ctx, raw, src);
-    let Some(path_at) = body.get("path") else {
-        return Err(body.err("`file` requires `path`"));
-    };
-    let Some(path) = render(path_at.as_str()?) else {
-        return Ok(None);
-    };
+pub(crate) fn parse(f: &Fields<'_, '_>) -> Parsed<Spec> {
+    let body = f.step.body;
+    let path = f.required("path")?;
 
-    let state = match body.get("state") {
-        Some(n) => {
-            let Some(name) = render(n.as_str()?) else {
-                return Ok(None);
-            };
-            State::parse(&name, n)?
-        }
+    let state = match f.get("state") {
+        Some(n) => State::parse(&f.text(n)?, n)?,
         None => State::File,
     };
 
-    let Some(meta) = parse_metadata(step, engine, ctx, raw)? else {
-        return Ok(None);
-    };
-    let (mode, owner, group) = (meta.mode, meta.owner, meta.group);
+    let Metadata { mode, owner, group } = parse_metadata(f)?;
 
-    let src_at = body.get("src");
-    let content_at = body.get("content");
+    let src_at = f.get("src");
+    let content_at = f.get("content");
     // A YAML boolean or an error, like `pkg`'s `cask` and `shell`'s `login`:
     // `.ok()` swallowed the type error, so `force: "true"` read as false.
-    let force = match body.get("force") {
-        Some(n) => n.as_bool()?,
-        None => false,
-    };
+    let force = f.flag("force")?;
 
     let mut link_to = None;
     let mut content = None;
@@ -221,36 +182,32 @@ pub(crate) fn parse(
             (Some(_), Some(s)) => {
                 return Err(s
                     .err("`content` and `src` are mutually exclusive")
-                    .with_note("content is the bytes; src is a file to copy them from"));
+                    .with_note("content is the bytes; src is a file to copy them from")
+                    .into());
             }
             (None, None) => {
                 return Err(body
                     .err("`file` state file needs `content` or `src`")
-                    .with_note("an empty file is `content: \"\"` — there is no touch"));
+                    .with_note("an empty file is `content: \"\"` — there is no touch")
+                    .into());
             }
             (Some(c), None) => {
-                let Some(text) = render(c.as_str()?) else {
-                    return Ok(None);
-                };
-                content = Some(text.into_bytes());
+                content = Some(f.text(c)?.into_bytes());
             }
             (None, Some(s)) => {
-                let Some(rel) = render(s.as_str()?) else {
-                    return Ok(None);
-                };
-                let from = crate::config::load::resolve(s.file, &expanduser(&rel));
+                let from = crate::config::load::resolve(s.file, &expanduser(&f.text(s)?));
                 // Spec §6.3, D18: on a walk that runs nothing, a source an
                 // earlier `shell` or `cmd` step has yet to build is unresolved,
                 // not missing. The bytes are the whole reason to parse this
                 // step, so there is no half-parsed spec to hand back — the walk
                 // that executes reads them after that step has run.
-                if defer_src && !from.exists() {
-                    return Ok(None);
+                if f.defer_src && !from.exists() {
+                    return Err(Unparsed::Unresolved);
                 }
                 match std::fs::read(&from) {
                     Ok(bytes) => content = Some(bytes),
                     Err(e) => {
-                        return Err(s.err(format!("cannot read {}: {e}", from.display())));
+                        return Err(s.err(format!("cannot read {}: {e}", from.display())).into());
                     }
                 }
             }
@@ -259,46 +216,45 @@ pub(crate) fn parse(
             let Some(s) = src_at else {
                 return Err(body
                     .err("`file` state link needs `src`")
-                    .with_note("src is what the link points at"));
+                    .with_note("src is what the link points at")
+                    .into());
             };
-            let Some(target) = render(s.as_str()?) else {
-                return Ok(None);
-            };
+            let target = f.text(s)?;
             // Spec §3: `~` expands in every path field the tool owns, and
             // `src` is one of them. "Stored as given" in §6.3 rules out
             // canonicalising — resolving `..`, following links, making a
             // relative target absolute — not this. Without it a link written
             // `~/.local/bin/moongit` never matches the absolute target on
             // disk and the step reports changed forever.
-            link_to = Some(expanduser_in(ctx, &target));
+            link_to = Some(expanduser_in(f.ctx, &target));
             // Spec §6.3: `content` is `state: file` only. On a link it was
             // accepted and did nothing.
             if let Some(n) = content_at {
                 return Err(n
                     .err("`content` does not apply to `state: link`")
-                    .with_note("a link has no bytes of its own; `src` is what it points at"));
+                    .with_note("a link has no bytes of its own; `src` is what it points at")
+                    .into());
             }
             // Spec §6.3: a symlink has no mode of its own worth setting, and
             // silently ignoring one is how a plan grows a line that does
             // nothing for a year.
-            for (name, node) in [
-                ("mode", body.get("mode")),
-                ("owner", body.get("owner")),
-                ("group", body.get("group")),
-            ] {
-                if let Some(n) = node {
+            for name in ["mode", "owner", "group"] {
+                if let Some(n) = f.get(name) {
                     return Err(n
                         .err(format!("`{name}` does not apply to `state: link`"))
-                        .with_note("set it on the file the link points at instead"));
+                        .with_note("set it on the file the link points at instead")
+                        .into());
                 }
             }
         }
         State::Dir | State::Absent => {
             if let Some(n) = content_at {
-                return Err(n.err(format!(
-                    "`content` does not apply to `state: {}`",
-                    state_name(state)
-                )));
+                return Err(n
+                    .err(format!(
+                        "`content` does not apply to `state: {}`",
+                        state_name(state)
+                    ))
+                    .into());
             }
             // The same for `src`, which is a file to copy or a link target and
             // nothing else. On a directory or an absence it did nothing.
@@ -310,13 +266,14 @@ pub(crate) fn parse(
                     ))
                     .with_note(
                         "src is a file to copy for `state: file`, or the target of `state: link`",
-                    ));
+                    )
+                    .into());
             }
         }
     }
 
-    Ok(Some(Spec {
-        path: expanduser_in(ctx, &path),
+    Ok(Spec {
+        path: expanduser_in(f.ctx, &path),
         state,
         content,
         link_to,
@@ -325,7 +282,7 @@ pub(crate) fn parse(
         group,
         force,
         label: None,
-    }))
+    })
 }
 
 fn state_name(s: State) -> &'static str {

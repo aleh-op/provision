@@ -18,7 +18,7 @@ pub(crate) mod service;
 pub(crate) mod template;
 
 use crate::config::model::{self, ActionDoc, Step};
-use crate::error::Result;
+use crate::error::{Diag, Result};
 use crate::exec::process;
 use crate::exec::sudo::Sudo;
 use crate::report::Failure;
@@ -196,14 +196,10 @@ impl Action {
 impl Action {
     /// Parse and render one step's action body.
     ///
-    /// `Ok(None)` means a field would not render. The expander's own sweep has
-    /// already reported that, with a position — reporting it again here would
-    /// turn one bad `{{ … }}` into two diagnostics.
-    ///
     /// `defer_src` says a `file` step's `src` may not exist yet: an earlier
     /// `shell` or `cmd` step in the same plan can create any path, and on a
     /// walk that runs nothing it has not created it. Such a step parses to
-    /// `Ok(None)` — unresolved rather than broken — and the walk that executes
+    /// `Unparsed::Unresolved` rather than broken, and the walk that executes
     /// passes `false`, so a source that is still missing when the step runs is
     /// the error it always was (spec §6.3, D18).
     pub(crate) fn parse(
@@ -212,43 +208,33 @@ impl Action {
         ctx: &Value,
         raw: bool,
         defer_src: bool,
-    ) -> Result<Option<Action>> {
+    ) -> Parsed<Action> {
+        let f = Fields {
+            engine,
+            step,
+            ctx,
+            raw,
+            defer_src,
+        };
         let body = step.body;
-        let render = |src: &str| rendered(engine, ctx, raw, src);
 
         let action = match step.key {
             "shell" => {
                 let long = body.as_str().is_err();
                 let script_at = if long {
-                    match body.get("script") {
-                        Some(n) => n,
-                        None => {
-                            return Err(body
-                                .err("`shell` requires `script`")
-                                .with_note("or write the script directly: `shell: |`"));
-                        }
-                    }
+                    f.require("script")
+                        .map_err(|d| d.with_note("or write the script directly: `shell: |`"))?
                 } else {
                     body
                 };
-                let Some(script) = render(script_at.as_str()?) else {
-                    return Ok(None);
-                };
-                let interpreter = match long.then(|| body.get("interpreter")).flatten() {
-                    Some(n) => {
-                        let Some(name) = render(n.as_str()?) else {
-                            return Ok(None);
-                        };
-                        Interpreter::parse(&name, n)?
-                    }
+                let script = f.text(script_at)?;
+                let interpreter = match f.get("interpreter") {
+                    Some(n) => Interpreter::parse(&f.text(n)?, n)?,
                     None => Interpreter::default_for_host(),
                 };
                 // A YAML boolean or an error, not a silent `false` (see `pkg`'s
                 // `cask`): `login: "true"` ran a non-login shell.
-                let login = match body.get("login") {
-                    Some(n) => n.as_bool()?,
-                    None => false,
-                };
+                let login = f.flag("login")?;
                 Action::Shell {
                     script,
                     interpreter,
@@ -264,20 +250,12 @@ impl Action {
                     reason = "both arms build the same Vec by different routes; an if-let hides that"
                 )]
                 let items: Vec<Value> = match body.as_seq() {
-                    Ok(nodes) => {
-                        let mut v = Vec::with_capacity(nodes.len());
-                        for n in nodes {
-                            match engine.render_node(n, ctx) {
-                                Ok(x) => v.push(x),
-                                Err(_) => return Ok(None),
-                            }
-                        }
-                        v
-                    }
+                    Ok(nodes) => nodes
+                        .into_iter()
+                        .map(|n| f.value(n))
+                        .collect::<Parsed<_>>()?,
                     Err(_) => {
-                        let Ok(value) = engine.render_node(body, ctx) else {
-                            return Ok(None);
-                        };
+                        let value = f.value(body)?;
                         // A string answers `try_iter` with its characters, so
                         // `cmd: "echo hi"` became the argv `e c h o …` and
                         // failed at run time as `cannot run e`. `pkg`'s
@@ -285,26 +263,27 @@ impl Action {
                         if value.kind() != minijinja::value::ValueKind::Seq {
                             return Err(body
                                 .err("`cmd` is a list of arguments")
-                                .with_note("cmd: [mv, src, dest] — use `shell` for a script"));
+                                .with_note("cmd: [mv, src, dest] — use `shell` for a script")
+                                .into());
                         }
                         match value.try_iter() {
                             Ok(it) => it.collect(),
                             Err(_) => {
                                 return Err(body
                                     .err("`cmd` is a list of arguments")
-                                    .with_note("cmd: [mv, src, dest] — use `shell` for a script"));
+                                    .with_note("cmd: [mv, src, dest] — use `shell` for a script")
+                                    .into());
                             }
                         }
                     }
                 };
                 if items.is_empty() {
-                    return Err(body.err("`cmd` is empty"));
+                    return Err(body.err("`cmd` is empty").into());
                 }
                 Action::Cmd(items.iter().map(ToString::to_string).collect())
             }
 
             "assert" => {
-                let text = |k: &str| body.get(k).map(|n| n.as_str()).transpose();
                 // The second of the two in document order, whichever it is.
                 let mut forms = body
                     .keys()?
@@ -313,11 +292,10 @@ impl Action {
                 if let (Some(_), Some((_, second))) = (forms.next(), forms.next()) {
                     return Err(second
                         .err("`command` and `expr` are mutually exclusive")
-                        .with_note(
-                            "command runs a shell command; expr is evaluated, nothing runs",
-                        ));
+                        .with_note("command runs a shell command; expr is evaluated, nothing runs")
+                        .into());
                 }
-                let command = text("command")?.and_then(render);
+                let command = f.optional("command")?;
                 // An `expr` is an expression, not a template: it is evaluated
                 // against the scope at run time, not rendered into text first.
                 let expr = body
@@ -327,75 +305,121 @@ impl Action {
                 if command.is_none() && expr.is_none() {
                     return Err(body
                         .err("`assert` needs `command` or `expr`")
-                        .with_note("command: a shell command that exits 0 · expr: an expression"));
+                        .with_note("command: a shell command that exits 0 · expr: an expression")
+                        .into());
                 }
                 Action::Assert {
                     command,
                     expr,
-                    msg: text("msg")?.and_then(render),
+                    msg: f.optional("msg")?,
                 }
             }
 
-            "file" => match file::parse(step, engine, ctx, raw, defer_src)? {
-                Some(spec) => Action::File(spec),
-                None => return Ok(None),
-            },
-
-            "defaults" => match defaults::parse(step, engine, ctx, raw)? {
-                Some(spec) => Action::Defaults(spec),
-                None => return Ok(None),
-            },
-
-            "download" => match download::parse(step, engine, ctx, raw)? {
-                Some(spec) => Action::Download(spec),
-                None => return Ok(None),
-            },
-
-            "json" => match json::parse(step, engine, ctx, raw, defer_src)? {
-                Some(spec) => Action::Json(spec),
-                None => return Ok(None),
-            },
-
-            "git" => match git::parse(step, engine, ctx, raw)? {
-                Some(spec) => Action::Git(spec),
-                None => return Ok(None),
-            },
-
-            "pkg" => match pkg::parse(step, engine, ctx, raw)? {
-                Some(spec) => Action::Pkg(spec),
-                None => return Ok(None),
-            },
-
-            "service" => match service::parse(step, engine, ctx, raw)? {
-                Some(spec) => Action::Service(spec),
-                None => return Ok(None),
-            },
-
-            "template" => match template::parse(step, engine, ctx, raw)? {
-                Some(spec) => Action::Template(spec),
-                None => return Ok(None),
-            },
-
+            "file" => Action::File(file::parse(&f)?),
+            "defaults" => Action::Defaults(defaults::parse(&f)?),
+            "download" => Action::Download(download::parse(&f)?),
+            "json" => Action::Json(json::parse(&f)?),
+            "git" => Action::Git(git::parse(&f)?),
+            "pkg" => Action::Pkg(pkg::parse(&f)?),
+            "service" => Action::Service(service::parse(&f)?),
+            "template" => Action::Template(template::parse(&f)?),
             // Unreachable in practice: `model` rejects any key that is not
             // an action, a structural keyword or a modifier before parsing
             // gets here, and every action key above is handled. An error
             // rather than `unreachable!` because a provisioning tool that
             // panics on a plan file is worse than one that explains itself.
-            other => return Err(step.at.err(format!("`{other}` is not an action"))),
+            other => return Err(step.at.err(format!("`{other}` is not an action")).into()),
         };
-        Ok(Some(action))
+        Ok(action)
     }
 }
 
-/// One field of an action body as the action sees it. `raw: true` means the
-/// body is not a template (spec §4): it still reaches the action, just as
-/// written. `None` is a field that would not render; the expander's sweep has
-/// already reported it.
-pub(crate) fn rendered(engine: &Engine, ctx: &Value, raw: bool, src: &str) -> Option<String> {
-    if raw {
-        Some(src.to_string())
-    } else {
-        engine.render(src, ctx).ok()
+/// Why an action body gave no action.
+pub(crate) enum Unparsed {
+    Bad(Diag),
+    /// A field would not render, or a `src` may not be judged yet. Nothing to
+    /// report here: the expander's own sweep has already said what there is to
+    /// say, with a position, and one bad `{{ … }}` is one diagnostic.
+    Unresolved,
+}
+
+impl From<Diag> for Unparsed {
+    fn from(d: Diag) -> Unparsed {
+        Unparsed::Bad(d)
+    }
+}
+
+pub(crate) type Parsed<T> = std::result::Result<T, Unparsed>;
+
+/// A step's body as its action reads it.
+pub(crate) struct Fields<'a, 'y> {
+    pub engine: &'a Engine,
+    pub step: &'a Step<'y>,
+    pub ctx: &'a Value,
+    /// `raw: true` means the body is not a template (spec §4): it still
+    /// reaches the action, just as written.
+    pub raw: bool,
+    pub defer_src: bool,
+}
+
+impl<'y> Fields<'_, 'y> {
+    pub(crate) fn get(&self, name: &str) -> Option<N<'y>> {
+        self.step.body.get(name)
+    }
+
+    pub(crate) fn require(&self, name: &str) -> Result<N<'y>> {
+        self.get(name).ok_or_else(|| {
+            self.step
+                .body
+                .err(format!("`{}` requires `{name}`", self.step.key))
+        })
+    }
+
+    pub(crate) fn render(&self, src: &str) -> Parsed<String> {
+        if self.raw {
+            return Ok(src.to_string());
+        }
+        self.engine
+            .render(src, self.ctx)
+            .or(Err(Unparsed::Unresolved))
+    }
+
+    /// A string, rendered. Any other YAML type is an error.
+    pub(crate) fn text(&self, at: N<'_>) -> Parsed<String> {
+        self.render(at.as_str()?)
+    }
+
+    /// Any scalar, rendered, for a field YAML may have typed.
+    pub(crate) fn scalar(&self, at: N<'_>) -> Parsed<String> {
+        self.render(&at.as_scalar_string()?)
+    }
+
+    /// Rendered with its type kept: a sole expression may yield a list (§3.4).
+    pub(crate) fn value(&self, at: N<'_>) -> Parsed<Value> {
+        self.engine
+            .render_node(at, self.ctx)
+            .or(Err(Unparsed::Unresolved))
+    }
+
+    pub(crate) fn required(&self, name: &str) -> Parsed<String> {
+        self.text(self.require(name)?)
+    }
+
+    pub(crate) fn optional(&self, name: &str) -> Parsed<Option<String>> {
+        self.get(name).map(|n| self.text(n)).transpose()
+    }
+
+    /// A YAML boolean, `false` when absent. Any other type is an error.
+    pub(crate) fn flag(&self, name: &str) -> Result<bool> {
+        self.get(name).map_or(Ok(false), |n| n.as_bool())
+    }
+
+    /// The step's `sudo`. One that will not read is reported by the expander.
+    pub(crate) fn sudo(&self) -> bool {
+        self.step
+            .mods
+            .sudo
+            .is_some_and(|n| model::mod_bool(n, self.engine, self.ctx).unwrap_or(false))
     }
 }
 

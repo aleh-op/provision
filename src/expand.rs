@@ -7,7 +7,7 @@
 //! bolted on afterwards, because a `when` that reads a `register` needs the
 //! registering step to have actually run (D14).
 
-use crate::actions::Action;
+use crate::actions::{Action, Unparsed};
 use crate::config::load::{self, Component, Loader};
 use crate::config::model::{self, Step};
 use crate::error::{Diag, Diags, Result};
@@ -1358,7 +1358,8 @@ impl Expander {
             // never sees.
             if renderable
                 && !derived
-                && let Err(d) = Action::parse(&self.engine, step, &ctx, raw, defer_src)
+                && let Err(Unparsed::Bad(d)) =
+                    Action::parse(&self.engine, step, &ctx, raw, defer_src)
             {
                 self.diags.push(d);
             }
@@ -1484,11 +1485,9 @@ impl Expander {
         defer_src: bool,
     ) -> Option<Prepared> {
         let action = match Action::parse(&self.engine, step, ctx, raw, defer_src) {
-            Ok(Some(a)) => a,
-            // A field would not render. The sweep above already said so, with
-            // a position; saying it twice is one typo, two diagnostics.
-            Ok(None) => return None,
-            Err(d) => {
+            Ok(a) => a,
+            Err(Unparsed::Unresolved) => return None,
+            Err(Unparsed::Bad(d)) => {
                 self.diags.push(d);
                 return None;
             }

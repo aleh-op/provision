@@ -13,13 +13,10 @@
 //! already is, so the sudo rules, the parent creation, the atomic write and
 //! the mode comparison have one implementation and not two.
 
-use super::{Acted, Ctx, Effect, file};
-use crate::config::model::Step;
-use crate::error::Result;
+use super::{Acted, Ctx, Effect, Fields, Parsed, Unparsed, file};
 use crate::report::Failure;
-use crate::template::{Engine, expanduser, expanduser_in};
+use crate::template::{expanduser, expanduser_in};
 use crate::yaml::N;
-use minijinja::Value;
 use serde_json::Value as J;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,55 +32,36 @@ pub(crate) struct Spec {
 
 // ── parsing ───────────────────────────────────────────────────────────────
 
-pub(crate) fn parse(
-    step: &Step<'_>,
-    engine: &Engine,
-    ctx: &Value,
-    raw: bool,
-    defer_src: bool,
-) -> Result<Option<Spec>> {
-    let body = step.body;
-    let render = |src: &str| super::rendered(engine, ctx, raw, src);
-
-    let Some(path_at) = body.get("path") else {
-        return Err(body.err("`json` requires `path`"));
-    };
-    let Some(path) = render(path_at.as_str()?) else {
-        return Ok(None);
-    };
-
-    let Some(meta) = file::parse_metadata(step, engine, ctx, raw)? else {
-        return Ok(None);
-    };
+pub(crate) fn parse(f: &Fields<'_, '_>) -> Parsed<Spec> {
+    let path = f.required("path")?;
+    let meta = file::parse_metadata(f)?;
 
     // `file`'s rule (§6.3), because it is the same choice: neither is an
     // error, both is an error positioned at the second.
-    let declared = match (body.get("content"), body.get("src")) {
+    let declared = match (f.get("content"), f.get("src")) {
         (Some(_), Some(s)) => {
             return Err(s
                 .err("`content` and `src` are mutually exclusive")
-                .with_note("content is the keys to merge; src is a .json file holding them"));
+                .with_note("content is the keys to merge; src is a .json file holding them")
+                .into());
         }
         (None, None) => {
-            return Err(body
+            return Err(f
+                .step
+                .body
                 .err("`json` needs `content` or `src`")
-                .with_note("content: the keys this plan owns · src: a .json file holding them"));
+                .with_note("content: the keys this plan owns · src: a .json file holding them")
+                .into());
         }
-        (Some(c), None) => match from_yaml(c, engine, ctx, raw)? {
-            Some(v) => v,
-            None => return Ok(None),
-        },
+        (Some(c), None) => from_yaml(c, f)?,
         (None, Some(s)) => {
-            let Some(rel) = render(s.as_str()?) else {
-                return Ok(None);
-            };
-            let from = crate::config::load::resolve(s.file, &expanduser(&rel));
+            let from = crate::config::load::resolve(s.file, &expanduser(&f.text(s)?));
             // D18, exactly as `file` reads it: on a walk that runs nothing, a
             // source an earlier command has yet to build is unresolved rather
             // than missing, and the declared keys are the whole reason to
             // parse this step.
-            if defer_src && !from.exists() {
-                return Ok(None);
+            if f.defer_src && !from.exists() {
+                return Err(Unparsed::Unresolved);
             }
             let text = std::fs::read_to_string(&from)
                 .map_err(|e| s.err(format!("cannot read {}: {e}", from.display())))?;
@@ -98,17 +76,18 @@ pub(crate) fn parse(
                             from.display(),
                             shape(&other)
                         ))
-                        .with_note("a merge declares keys, so the source has to have keys"));
+                        .with_note("a merge declares keys, so the source has to have keys")
+                        .into());
                 }
             }
         }
     };
 
-    Ok(Some(Spec {
-        path: expanduser_in(ctx, &path),
+    Ok(Spec {
+        path: expanduser_in(f.ctx, &path),
         declared,
         meta,
-    }))
+    })
 }
 
 /// The declared keys, written as YAML in the plan and read as data.
@@ -116,48 +95,36 @@ pub(crate) fn parse(
 /// Every string in the tree is templated and the shape is not (§6.11): a
 /// `{{ … }}` may produce a value, never a key structure, which is what keeps
 /// a plan readable without rendering it first.
-fn from_yaml(
-    at: N<'_>,
-    engine: &Engine,
-    ctx: &Value,
-    raw: bool,
-) -> Result<Option<serde_json::Map<String, J>>> {
+fn from_yaml(at: N<'_>, f: &Fields<'_, '_>) -> Parsed<serde_json::Map<String, J>> {
     let J::Object(mut map) = at.to_json()? else {
         return Err(at
             .err(format!("`content` is {}, not a mapping", at.kind()))
-            .with_note("a merge declares keys, so content has to have keys"));
+            .with_note("a merge declares keys, so content has to have keys")
+            .into());
     };
-    if !render_strings(&mut map, engine, ctx, raw) {
-        return Ok(None);
+    for v in map.values_mut() {
+        render_strings(v, f)?;
     }
-    Ok(Some(map))
+    Ok(map)
 }
 
-/// Render every string in the tree in place. `false` means one of them would
-/// not render — the expander's own sweep has already said which, with a
-/// position, so this stays silent (`Action::parse`).
-fn render_strings(
-    map: &mut serde_json::Map<String, J>,
-    engine: &Engine,
-    ctx: &Value,
-    raw: bool,
-) -> bool {
-    map.values_mut().all(|v| render_value(v, engine, ctx, raw))
-}
-
-fn render_value(v: &mut J, engine: &Engine, ctx: &Value, raw: bool) -> bool {
+/// Render every string in the tree in place.
+fn render_strings(v: &mut J, f: &Fields<'_, '_>) -> Parsed<()> {
     match v {
-        J::String(s) => match super::rendered(engine, ctx, raw, s) {
-            Some(text) => {
-                *s = text;
-                true
+        J::String(s) => *s = f.render(s)?,
+        J::Array(items) => {
+            for i in items {
+                render_strings(i, f)?;
             }
-            None => false,
-        },
-        J::Array(items) => items.iter_mut().all(|i| render_value(i, engine, ctx, raw)),
-        J::Object(m) => render_strings(m, engine, ctx, raw),
-        _ => true,
+        }
+        J::Object(m) => {
+            for v in m.values_mut() {
+                render_strings(v, f)?;
+            }
+        }
+        _ => {}
     }
+    Ok(())
 }
 
 // ── the merge ─────────────────────────────────────────────────────────────
