@@ -630,37 +630,52 @@ impl Expander {
             Ok(s) => s,
             Err(d) => return Cond::Error(d),
         };
-        let expr = expr.as_str();
-        let at = |m: String| when.err(m);
-        // A `when` reading a registered result cannot be evaluated before the
-        // step that registers it has run — unless the rest of it settles the
-        // answer first (#123). It is evaluated against a context that records
-        // every lookup of a register in reach; one that never looked the name
-        // up could not have gone another way, whatever the name holds.
+        match self.eval_known(&expr, scope, when) {
+            None => Cond::Unprobed,
+            Some(Ok(true)) => Cond::True,
+            Some(Ok(false)) => Cond::False,
+            Some(Err(d)) => Cond::Error(d),
+        }
+    }
+
+    /// `expr`, or `None` when its answer hangs on a register whose step has
+    /// not run (D14). It is evaluated against a context that records every
+    /// lookup of a register in reach; one that never looked the name up could
+    /// not have gone another way, whatever the name holds (#123).
+    fn eval_known(&self, expr: &str, scope: &Scope, at: N<'static>) -> Option<Result<bool>> {
+        let err = |m: String| at.err(m);
         let unknown = self.registers_read(expr, scope);
-        if !unknown.is_empty() {
-            let watched = Arc::new(Watched {
-                vars: scope.ctx_map(),
-                unknown,
-                looked_up: AtomicBool::new(false),
-            });
-            let verdict =
-                self.engine
-                    .eval_bool(expr, &Value::from_dyn_object(Arc::clone(&watched)), &at);
-            if watched.looked_up.load(Ordering::SeqCst) {
-                return Cond::Unprobed;
-            }
-            return match verdict {
-                Ok(true) => Cond::True,
-                Ok(false) => Cond::False,
-                Err(d) => Cond::Error(d),
-            };
+        if unknown.is_empty() {
+            return Some(self.engine.eval_bool(expr, &scope.ctx(), &err));
         }
-        match self.engine.eval_bool(expr, &scope.ctx(), &at) {
-            Ok(true) => Cond::True,
-            Ok(false) => Cond::False,
-            Err(d) => Cond::Error(d),
+        let watched = Arc::new(Watched {
+            vars: scope.ctx_map(),
+            unknown,
+            looked_up: AtomicBool::new(false),
+        });
+        let verdict =
+            self.engine
+                .eval_bool(expr, &Value::from_dyn_object(Arc::clone(&watched)), &err);
+        (!watched.looked_up.load(Ordering::SeqCst)).then_some(verdict)
+    }
+
+    /// Whether an assert's verdict hangs on a register whose step has not run
+    /// (D14). `failed_when` and `changed_when` count by name alone: they also
+    /// read `result`, which does not exist until the assert runs.
+    fn assert_awaits_register(&self, step: &Step<'static>, scope: &Scope) -> bool {
+        if step.key != "assert" {
+            return false;
         }
+        let expr_waits = model::assert_expr(step).is_some_and(|e| {
+            e.as_str()
+                .is_ok_and(|src| self.eval_known(src, scope, e).is_none())
+        });
+        expr_waits
+            || [step.mods.failed_when, step.mods.changed_when]
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.as_scalar_string().ok())
+                .any(|src| !self.registers_read(&src, scope).is_empty())
     }
 
     /// Spec §4: `register` binds last, so a step's own `when`, `changed_when`
@@ -1374,7 +1389,8 @@ impl Expander {
             return;
         };
 
-        let unprobed = matches!(self.mode, Mode::Plan { probe: false });
+        let unprobed = matches!(self.mode, Mode::Plan { probe: false })
+            || self.assert_awaits_register(step, scope);
         if unprobed {
             self.bind_register(step, scope, None, &Status::WouldRunUnprobed);
             self.record(step, scope, depth, Status::WouldRunUnprobed);
@@ -2120,7 +2136,7 @@ enum Cond {
     Error(Diag),
 }
 
-/// A `when`'s context under `plan` that records a lookup of any name in
+/// An expression's context under `plan` that records a lookup of any name in
 /// `unknown` — the registers whose steps have not run (#123, D14). A name's
 /// value reaches an expression only through `get_value`, so an evaluation
 /// that left `looked_up` down never saw the register, and its verdict is the

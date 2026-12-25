@@ -450,6 +450,16 @@ from the value's type, and a register-derived name can hold any type.
 Watching the lookup instead makes the name the unit, so the type does not
 matter.
 
+**Amended 2026-12-25 (#152), owner's call.** An assert's `expr`,
+`failed_when` and `changed_when` hold no braces, so the check that looks for
+registers in template text missed them, and `plan` failed an assert on the
+placeholder that `apply` passes. Such an assert is now unprobed. Spec §6.7's
+rule that a failed assert under `plan` is information and still exits 1
+stands for an assert plan can judge; a verdict on a placeholder is not
+information. An `expr` gets the lookup rule above. `failed_when` and
+`changed_when` count by name, because they also read `result`, which does not
+exist until the assert has run.
+
 ## D15 — `unknown` counts as a change for `plan`'s exit code
 
 **Decision.** `plan` exits 2 for any step that is not `ok` or `skipped` —

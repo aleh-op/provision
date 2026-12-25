@@ -1518,6 +1518,45 @@ fn a_when_the_rest_of_the_condition_decides_is_not_unprobed() {
 }
 
 #[test]
+fn an_assert_reading_a_register_is_unprobed_under_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture("register_assert.yml");
+    let out = run_in(
+        dir.path(),
+        &["plan", path.to_str().unwrap(), "--json", "--color=never"],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let steps: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).expect(l))
+        .filter(|r: &serde_json::Value| r["event"] == "step")
+        .collect();
+    assert_eq!(steps.len(), 7, "{stdout}");
+    for s in &steps {
+        let want = s["name"].as_str().unwrap().split(' ').next().unwrap();
+        assert_eq!(s["status"], want, "{s}");
+    }
+    assert_eq!(out.status.code(), Some(2), "{stdout}");
+
+    let (code, out) = apply(dir.path(), "register_assert.yml", &[]);
+    assert_eq!(code, 0, "{out}");
+}
+
+#[test]
+fn an_assert_settled_without_the_register_still_fails_the_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let plan = dir.path().join("p.yml");
+    std::fs::write(
+        &plan,
+        "- shell: echo x\n  changed_when: false\n  register: r\n- name: guard\n  assert: {expr: \"false and r.changed\"}\n",
+    )
+    .unwrap();
+    let out = run_in(dir.path(), &["plan", plan.to_str().unwrap()]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+}
+
+#[test]
 fn a_filter_on_a_register_is_unprobed_until_apply_computes_it() {
     // Regression test for #16: `{{ crc.stdout | trim | int }}` failed
     // validate, plan and apply's pre-walk on the placeholder's empty string.
