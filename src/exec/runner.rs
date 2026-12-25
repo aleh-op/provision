@@ -115,7 +115,7 @@ pub(crate) struct Done {
 }
 
 impl Done {
-    fn one(status: Status) -> Done {
+    pub(crate) fn one(status: Status) -> Done {
         Done {
             status,
             out: None,
