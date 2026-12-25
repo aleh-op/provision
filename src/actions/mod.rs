@@ -49,10 +49,6 @@ pub(crate) enum Action {
     Template(template::Spec),
     Service(service::Spec),
     Pkg(pkg::Spec),
-    /// The stand-in a gate's spawn context carries. `unless` runs an argv
-    /// the runner builds itself, so `gate_context` needs an `Action` it will
-    /// never look at — and naming that honestly beats reusing a real variant.
-    Gate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,8 +150,7 @@ impl Action {
             | Action::Json(_)
             | Action::Pkg(_)
             | Action::Service(_)
-            | Action::Template(_)
-            | Action::Gate => None,
+            | Action::Template(_) => None,
         }
     }
 
@@ -165,23 +160,21 @@ impl Action {
         matches!(self, Action::Assert { .. })
     }
 
-    /// The table row this variant belongs to, or `None` for the gate's
-    /// stand-in. No wildcard, and each arm names its row's static: a new
-    /// variant fails the build until it points at a row.
-    pub(crate) fn doc(&self) -> Option<&'static ActionDoc> {
+    /// The table row this variant belongs to. No wildcard, and each arm names
+    /// its row's static: a new variant fails the build until it points at one.
+    pub(crate) fn doc(&self) -> &'static ActionDoc {
         match self {
-            Action::Shell { .. } => Some(&model::SHELL),
-            Action::Cmd(_) => Some(&model::CMD),
-            Action::Assert { .. } => Some(&model::ASSERT),
-            Action::Defaults(_) => Some(&model::DEFAULTS),
-            Action::Download(_) => Some(&model::DOWNLOAD),
-            Action::File(_) => Some(&model::FILE),
-            Action::Git(_) => Some(&model::GIT),
-            Action::Json(_) => Some(&model::JSON),
-            Action::Template(_) => Some(&model::TEMPLATE),
-            Action::Service(_) => Some(&model::SERVICE),
-            Action::Pkg(_) => Some(&model::PKG),
-            Action::Gate => None,
+            Action::Shell { .. } => &model::SHELL,
+            Action::Cmd(_) => &model::CMD,
+            Action::Assert { .. } => &model::ASSERT,
+            Action::Defaults(_) => &model::DEFAULTS,
+            Action::Download(_) => &model::DOWNLOAD,
+            Action::File(_) => &model::FILE,
+            Action::Git(_) => &model::GIT,
+            Action::Json(_) => &model::JSON,
+            Action::Template(_) => &model::TEMPLATE,
+            Action::Service(_) => &model::SERVICE,
+            Action::Pkg(_) => &model::PKG,
         }
     }
 
@@ -189,7 +182,7 @@ impl Action {
     /// through an exit code. It never reaches the runner's argv path. Read from
     /// the action's own table row, which the compiler guarantees it has.
     pub(crate) fn is_typed(&self) -> bool {
-        self.doc().is_some_and(|d| d.typed)
+        self.doc().typed
     }
 }
 
